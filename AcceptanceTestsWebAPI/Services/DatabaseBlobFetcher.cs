@@ -24,7 +24,7 @@ public sealed class DatabaseBlobFetcher(
         string runDirectory = Path.Combine(root, runId.ToString("D"));
         System.IO.Directory.CreateDirectory(runDirectory);
         BlobContainerClient client = containers.GetContainer(containerName);
-        var paths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);        
         int downloaded = 0;
 
         await foreach (BlobItem blob in client.GetBlobsAsync(BlobTraits.None, BlobStates.None, "databases/", cancellationToken))
