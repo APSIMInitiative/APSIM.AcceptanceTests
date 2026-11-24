@@ -106,7 +106,7 @@ public class PullRequestEndpoints
             else
             {
                 updated = await current.ExecuteUpdateAsync(
-                    setters => setters.SetProperty(row => row.EndTime, startTime),
+                    setters => setters.SetProperty(row => row.EndTime, row => row.EndTime),
                     cancellationToken);
                 if (updated == 1)
                 {
