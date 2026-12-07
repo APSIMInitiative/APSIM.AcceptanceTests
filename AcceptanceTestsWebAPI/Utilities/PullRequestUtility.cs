@@ -15,6 +15,9 @@ public static class PullRequestUtility
         List<string> errors = new();
         if (string.IsNullOrEmpty(request.PullRequest))
             errors.Add("Json fragment missing pullRequest number");
+        else if (request.PullRequest.Any(character => character < '0' || character > '9') ||
+            CreateAzureStorageContainerName(CreateName(request.PullRequest, DateTime.MinValue)).Length > 63)
+            errors.Add("pullRequest must contain only digits and produce a container name of at most 63 characters");
 
         if (string.IsNullOrEmpty(request.Commit))
             errors.Add("Json fragment missing commit hash");
