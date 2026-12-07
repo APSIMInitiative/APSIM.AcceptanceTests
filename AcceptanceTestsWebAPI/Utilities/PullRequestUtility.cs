@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using AcceptanceTestsWebAPI.Requests;
 
@@ -15,6 +16,10 @@ public static class PullRequestUtility
         List<string> errors = new();
         if (string.IsNullOrEmpty(request.PullRequest))
             errors.Add("Json fragment missing pullRequest number");
+
+        // Make sure we get an actual number.
+        if (int.TryParse(request.PullRequest, out _) == false)
+            errors.Add("Json fragment pullRequest is not a valid GitHub pull request number");
 
         if (string.IsNullOrEmpty(request.Commit))
             errors.Add("Json fragment missing commit hash");
@@ -58,6 +63,10 @@ public static class PullRequestUtility
     /// <returns></returns>
     public static string CreateAzureStorageContainerName(string acceptanceJobEntityName )
     {
+        string containerName = $"{acceptanceJobEntityName}-storage";
+        // Azure has a hard limit of 63 characters. Make sure it doesn't exceed this limit.
+        if (containerName.Length > 63)
+            throw new Exception("The Azure storage container name contains more than 63 characters.");
         return $"{acceptanceJobEntityName}-storage";
     }
 }
