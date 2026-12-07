@@ -5,6 +5,10 @@ from Azure Blob Storage. It is separate from the API's own SQLite database:
 SQLite stores pull request attempts, task and fetch state; the downloaded `.db`
 files are retained as files on disk.
 
+Database downloads are temporarily disabled: the worker registration is
+commented out, so completed runs remain queued until it is re-enabled.
+The sequence below describes the workflow when the worker is enabled.
+
 ## Entity hierarchy
 
 ```text

@@ -88,6 +88,9 @@ For the state transitions, retries and polling example, see
 
 ## Database downloads
 
+Database downloads are temporarily disabled. Completed runs remain queued
+until the fetch worker is re-enabled.
+
 Set `DatabaseFetch:StorageAccountUri` to the HTTPS URI of the Azure storage
 account and `DatabaseFetch:Directory` to a directory on persistent storage.
 Environment variables `DatabaseFetch__StorageAccountUri` and

@@ -62,7 +62,8 @@ public class Builder
         builder.Services.Configure<DatabaseFetchOptions>(builder.Configuration.GetSection("DatabaseFetch"));
         builder.Services.AddSingleton<IBlobContainerProvider, AzureBlobContainerProvider>();
         builder.Services.AddSingleton<IDatabaseBlobFetcher, DatabaseBlobFetcher>();
-        builder.Services.AddHostedService<DatabaseFetchWorker>();
+        // Temporarily disable database downloads; queued fetches will remain pending.
+        // builder.Services.AddHostedService<DatabaseFetchWorker>();
         builder.Services.AddSwaggerGen(options =>
         {
             options.SwaggerDoc("v1", new OpenApiInfo
