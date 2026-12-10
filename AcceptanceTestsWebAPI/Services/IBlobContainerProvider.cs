@@ -6,4 +6,6 @@ namespace AcceptanceTestsWebAPI.Services;
 public interface IBlobContainerProvider
 {
     BlobContainerClient GetContainer(string containerName);
+
+    Task CreateContainerIfNotExistsAsync(string containerName, CancellationToken cancellationToken);
 }

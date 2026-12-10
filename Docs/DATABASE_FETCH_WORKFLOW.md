@@ -30,12 +30,13 @@ by container name.
 
 ## End-to-end sequence
 
-1. **Register the pull request.** `GET /api/pr/open` creates a pull request
-   record for a pull request number, commit and author. The API requires this
-   record before a run can start.
+1. **Register the pull request.** `GET /api/pr/open` creates the Azure pool,
+   initial run record and its storage container for the pull request number,
+   commit, author and UTC timestamp. The API requires this record before a run
+   can start, and the same timestamp must be supplied to the initial start request.
 2. **Start a run.** `POST /api/pr/start` supplies the pull request, commit,
-   exact Azure container name and a non-empty list of distinct job paths. The
-   container name is the Azure job name with `-storage` appended.
+   timestamp and a non-empty list of distinct job paths. The timestamp
+   determines the Azure job name, and its container name adds `-storage`.
    `PullRequestEndpoints.Start` validates the request, starts the existing
    created job on the first run, or creates a new current job for a rerun.
    It records a task for each path and sets the job to `Running`. The job's
@@ -87,7 +88,7 @@ Examples of the request bodies and deployment settings are in the
 | [`DatabaseManager`](../AcceptanceTestsWebAPI/Data/DatabaseManager.cs) | Polls running pull requests, closes completed runs and queues downloads, or marks incomplete runs as timed out. |
 | [`DatabaseFetchWorker`](../AcceptanceTestsWebAPI/Services/DatabaseFetchWorker.cs) | Polls the durable queue, claims and renews leases, calls the fetcher, and records success or schedules retries. |
 | [`IDatabaseBlobFetcher`](../AcceptanceTestsWebAPI/Services/IDatabaseBlobFetcher.cs) and [`DatabaseBlobFetcher`](../AcceptanceTestsWebAPI/Services/DatabaseBlobFetcher.cs) | Define and implement downloading the database files for one run. |
-| [`IBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/IBlobContainerProvider.cs) and [`AzureBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/AzureBlobContainerProvider.cs) | Obtain a container client for the configured Azure account using `DefaultAzureCredential`. |
+| [`IBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/IBlobContainerProvider.cs) and [`AzureBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/AzureBlobContainerProvider.cs) | Obtain a container client for the configured Azure account using its account key. |
 | [`DatabaseFetchOptions`](../AcceptanceTestsWebAPI/Services/DatabaseFetchOptions.cs) | Holds the storage account URI and local download directory. |
 | [`Builder`](../AcceptanceTestsWebAPI/Configuration/Builder.cs) and [`Application`](../AcceptanceTestsWebAPI/Configuration/Application.cs) | Register the services and SQLite context, and apply EF Core migrations at startup except in the `Testing` environment. |
 
@@ -116,13 +117,15 @@ exception details.
 
 ## Blob selection and local files
 
-- Configure `DatabaseFetch:StorageAccountUri` as the HTTPS storage account
-  URI and `DatabaseFetch:Directory` as the download root. Environment variables
-  `DatabaseFetch__StorageAccountUri` and `DatabaseFetch__Directory` override
-  these settings. Relative directories resolve against the API content root.
-- `AzureBlobContainerProvider` uses `DefaultAzureCredential`. The identity
-  needs permission to list and read blobs in the run's containers, such as
-  the Storage Blob Data Reader role. Keep credentials out of configuration files.
+- Configure `DatabaseFetch:StorageAccountName` and
+  `DatabaseFetch:StorageAccountKey` with environment variables
+  `DatabaseFetch__StorageAccountName` and `DatabaseFetch__StorageAccountKey`.
+  The account key is secret; do not commit it to configuration files.
+  `DatabaseFetch:Directory` (overridden by `DatabaseFetch__Directory`) is the
+  download root. Relative directories resolve against the API content root.
+- `AzureBlobContainerProvider` authenticates with the configured storage
+  account key, which grants the API access to create containers and list/read
+  blobs. Rotate the key through the storage account when needed.
 - The fetcher lists the `databases/` prefix and selects `.db` extensions
   case-insensitively. For example, `databases/wheat/results.db` is saved as
   `<download-root>/<run-id>/wheat/results.db`.

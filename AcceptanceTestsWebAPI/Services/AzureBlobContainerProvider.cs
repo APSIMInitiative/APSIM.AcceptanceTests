@@ -1,17 +1,27 @@
-using Azure.Identity;
 using Azure.Storage.Blobs;
+using Azure.Storage;
 using Microsoft.Extensions.Options;
 
 namespace AcceptanceTestsWebAPI.Services;
 
-/// <summary>Creates container clients using the configured account and Azure default credentials.</summary>
+/// <summary>Creates container clients using the configured storage account key.</summary>
 public sealed class AzureBlobContainerProvider(IOptions<DatabaseFetchOptions> options) : IBlobContainerProvider
 {
     public BlobContainerClient GetContainer(string containerName)
     {
-        if (!Uri.TryCreate(options.Value.StorageAccountUri, UriKind.Absolute, out Uri? accountUri) ||
-            accountUri.Scheme != Uri.UriSchemeHttps)
-            throw new InvalidOperationException("DatabaseFetch:StorageAccountUri must be an absolute HTTPS storage account URI.");
-        return new BlobServiceClient(accountUri, new DefaultAzureCredential()).GetBlobContainerClient(containerName);
+        DatabaseFetchOptions settings = options.Value;
+        if (string.IsNullOrWhiteSpace(settings.StorageAccountName))
+            throw new InvalidOperationException("DatabaseFetch:StorageAccountName must be configured.");
+        if (string.IsNullOrWhiteSpace(settings.StorageAccountKey))
+            throw new InvalidOperationException("DatabaseFetch:StorageAccountKey must be configured.");
+
+        Uri accountUri = new($"https://{settings.StorageAccountName}.blob.core.windows.net");
+        var credential = new StorageSharedKeyCredential(settings.StorageAccountName, settings.StorageAccountKey);
+        return new BlobServiceClient(accountUri, credential).GetBlobContainerClient(containerName);
+    }
+
+    public async Task CreateContainerIfNotExistsAsync(string containerName, CancellationToken cancellationToken)
+    {
+        await GetContainer(containerName).CreateIfNotExistsAsync(cancellationToken: cancellationToken);
     }
 }

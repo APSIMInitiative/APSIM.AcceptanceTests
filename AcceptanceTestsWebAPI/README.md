@@ -39,7 +39,7 @@ Pool creation must succeed before the initial job record is saved.
 | --- | --- | --- |
 | GET | `/api` | API status |
 | GET | `/api/health` | Health response |
-| GET | `/api/pr/open` | Create the Azure pool and initial job record; query: `pullRequest`, `commit`, `author` |
+| GET | `/api/pr/open` | Create pool, initial run and storage container; query: PR, commit, author, `dateTime` |
 | POST | `/api/pr/start` | Start the initial job or a new attempt |
 | POST | `/api/pr/jobcomplete` | Record completion of a task path |
 | GET | `/api/pr/get` | Get the current job; query: `pullRequest`, `commit` |
@@ -51,11 +51,17 @@ Pool creation must succeed before the initial job record is saved.
 Deleting records also deletes their task records; it does not delete downloaded
 files or Azure containers.
 
-Open a PR and commit before starting its first job. A start request requires a
-non-empty list of distinct paths and a UTC timestamp in `yyyy-MM-ddTHH:mm:ss`
-format, without fractional seconds or a time-zone suffix.
-The timestamp determines the Azure job name and its storage container. Each
-rerun must produce a distinct job name for that PR and commit:
+Open a PR and commit before starting its first job. The open request requires a
+UTC `dateTime` in `yyyy-MM-ddTHH:mm:ss` format, without fractional seconds or a
+time-zone suffix. It determines the initial Azure job name and storage container;
+use the same timestamp in the first start request. Each start request requires a
+non-empty list of distinct paths, and each rerun must use a distinct timestamp.
+The API identity must be able to create containers in the configured storage
+account.
+
+```http
+GET /api/pr/open?pullRequest=123&commit=a1b2c3d&author=octocat&dateTime=2026-10-15T04%3A03%3A22
+```
 
 Invalid start requests return HTTP 400 with a `status` array containing all
 request-validation errors.
@@ -100,16 +106,17 @@ For the state transitions, retries and polling example, see
 Database downloads are temporarily disabled. Completed runs remain queued
 until the fetch worker is re-enabled.
 
-Set `DatabaseFetch:StorageAccountUri` to the HTTPS URI of the Azure storage
-account and `DatabaseFetch:Directory` to a directory on persistent storage.
-Environment variables `DatabaseFetch__StorageAccountUri` and
-`DatabaseFetch__Directory` can override these settings. The configured default
+Set `DatabaseFetch:StorageAccountName` and `DatabaseFetch:StorageAccountKey`
+using environment variables `DatabaseFetch__StorageAccountName` and
+`DatabaseFetch__StorageAccountKey`. Keep the account key secret; do not commit
+it to configuration files. Set `DatabaseFetch:Directory` to a directory on
+persistent storage with `DatabaseFetch__Directory`. The configured default
 download directory is `FetchedDatabases`, relative to the API content root.
 Mount it on persistent storage when running in a container.
 
-The worker uses `DefaultAzureCredential`; its identity needs permission to list
-and read blobs. Once all tasks complete, it downloads `.db` blobs from the
-`databases/` prefix to `<download directory>/<job ID>/<path under databases/>`.
+The storage account key grants the API access to create containers and list
+and read blobs. Once all tasks complete, the worker downloads `.db` blobs from
+the `databases/` prefix to `<download directory>/<job ID>/<path under databases/>`.
 An empty listing succeeds with zero files. Failed downloads are retried; fetch
 status and errors are available from `/api/pr/fetch`.
 

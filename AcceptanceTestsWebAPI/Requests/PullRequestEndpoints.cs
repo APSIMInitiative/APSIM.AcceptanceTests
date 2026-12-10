@@ -47,24 +47,48 @@ public class PullRequestEndpoints
     /// <param name="pullRequest">Pull request number, such as <c>123</c>.</param>
     /// <param name="commit">Commit hash identifying the revision, such as <c>a1b2c3d</c>.</param>
     /// <param name="author">Author's name, such as <c>octocat</c>.</param>
+    /// <param name="dateTime">UTC timestamp in <c>yyyy-MM-ddTHH:mm:ss</c> format.</param>
     /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
     /// <param name="poolCreator">Creates the Azure Batch pool.</param>
+    /// <param name="containers">Creates the run's Azure Blob Storage container.</param>
+    /// <param name="cancellationToken">Cancels asynchronous operations.</param>
     public async static Task<IResult> Open(
         string pullRequest,
         string commit,
         string author,
+        string dateTime,
         [FromServices] AcceptanceTestsDbContext db,
         [FromServices] IConfiguration configuration,
-        [FromServices] IAzurePoolCreator poolCreator)
+        [FromServices] IAzurePoolCreator poolCreator,
+        [FromServices] IBlobContainerProvider containers,
+        CancellationToken cancellationToken)
     {
-        string poolName = Utilities.PullRequestUtility.CreateName(pullRequest, DateTime.UtcNow);
         if (string.IsNullOrEmpty(pullRequest) ||
-            pullRequest.Any(character => character < '0' || character > '9') || poolName.Length > 64)
+            pullRequest.Any(character => character < '0' || character > '9'))
         {
             return Results.BadRequest(new { status = "Invalid pull request number for an Azure Batch pool" });
         }
 
-        if (await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit) != null)
+        if (!DateTime.TryParseExact(
+                dateTime,
+                "yyyy-MM-dd'T'HH:mm:ss",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal |
+                    System.Globalization.DateTimeStyles.AdjustToUniversal,
+                out DateTime parsedDateTime))
+        {
+            return Results.BadRequest(new
+            {
+                status = "dateTime must be a UTC timestamp in yyyy-MM-ddTHH:mm:ss format"
+            });
+        }
+
+        string poolName = Utilities.PullRequestUtility.CreateName(pullRequest, parsedDateTime);
+        if (poolName.Length > 64 || $"{poolName}-storage".Length > 63)
+            return Results.BadRequest(new { status = "Invalid pull request number for an Azure Batch pool" });
+        string containerName = Utilities.PullRequestUtility.CreateAzureStorageContainerName(poolName);
+
+        if (await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit, cancellationToken) != null)
             return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} already exists" });
 
         string? primaryAccessKey = configuration["AzureBatch:PrimaryAccessKey"];
@@ -72,25 +96,26 @@ public class PullRequestEndpoints
             throw new InvalidOperationException("AzureBatch:PrimaryAccessKey is not configured.");
 
         poolCreator.CreatePool(primaryAccessKey, poolName);
+        await containers.CreateContainerIfNotExistsAsync(containerName, cancellationToken);
 
-        DateTime now = DateTime.Now;
         AcceptanceJobEntity pr = new()
         {
             Id = Guid.NewGuid(),
+            Name = poolName,
             PullRequestNumber = pullRequest,
             Commit = commit,
             Author = author,
-            StartTime = now,
+            StartTime = parsedDateTime,
             NumberOfTasks = 0,
             NumberOfTasksCompleted = 0,
             Status = PullRequestStatus.Created,
-            EndTime = now
+            EndTime = parsedDateTime
         };
 
-        await db.PullRequests.AddAsync(pr);
-        await db.SaveChangesAsync();
+        await db.PullRequests.AddAsync(pr, cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
 
-        return Results.Ok(new { status = "ok" });
+        return Results.Ok(new { status = "ok", containerName });
     }
 
     /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
@@ -128,21 +153,26 @@ public class PullRequestEndpoints
         if (pr.Status == PullRequestStatus.Running)
             return Results.BadRequest(new { status = $"Pull Request with number {pullRequestNumber} and commit hash {commit} is already running" });
 
-        if (await db.PullRequests.AnyAsync(run => run.Name == jobName, cancellationToken))
+        if (await db.PullRequests.AnyAsync(run => run.Name == jobName && run.Id != pr.Id, cancellationToken))
             return Results.Conflict(new
             {
                 status = "The job name has already been used"
             });
 
+        if (pr.Status == PullRequestStatus.Created && !string.IsNullOrEmpty(pr.Name) && pr.Name != jobName)
+            return Results.Conflict(new { status = "The start timestamp does not match the registered run" });
+
         DateTime startTime = DateTime.Now;
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        Guid runId = string.IsNullOrEmpty(pr.ContainerName) ? pr.Id : Guid.NewGuid();
+        bool isInitialRun = string.IsNullOrEmpty(pr.ContainerName) ||
+            (pr.Status == PullRequestStatus.Created && pr.Name == jobName);
+        Guid runId = isInitialRun ? pr.Id : Guid.NewGuid();
         var current = db.CurrentPullRequests.Where(row => row.Id == pr.Id &&
             row.Status != PullRequestStatus.Running);
         int updated;
         try
         {
-            if (string.IsNullOrEmpty(pr.ContainerName))
+            if (isInitialRun)
             {
                 updated = await current.ExecuteUpdateAsync(setters => setters
                     .SetProperty(row => row.NumberOfTasks, request.Paths.Length)

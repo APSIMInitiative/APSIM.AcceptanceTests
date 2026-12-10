@@ -275,25 +275,14 @@ public class Azure
     }
 
     /// <summary>
-    /// Creates an Azure container using the given login information and name
-    /// Will throw if the container already exists.
+    /// Creates an Azure container using the given login information and name if it does not already exist.
     /// </summary>
     /// <param name="storageConnectionString">An Azure storage connection string</param>
     /// <param name="storageName">The name of the Azure storage container for this run</param>
-    /// <exception cref="Exception"></exception>
     public static BlobContainerClient CreateAzureContainer(string storageConnectionString, string storageName)
     {
-        //Connect to Azure storage
         BlobContainerClient containerClient = new(storageConnectionString, storageName);
-
-        // throw if the container already exists.
-        // Note: in debug situations it's normal for this line to through 3 times before moving on.
-        bool containerExists = containerClient.Exists();
-        if (containerExists)
-            throw new Exception($"Cannot create output container on Azure as it already exists.");
-
-        //Create the container
-        containerClient.Create();
+        containerClient.CreateIfNotExists();
         
         return containerClient;
     }

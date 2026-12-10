@@ -88,6 +88,9 @@ public sealed class DatabaseBlobFetcherTests
     private sealed class FakeProvider(BlobContainerClient client) : IBlobContainerProvider
     {
         public BlobContainerClient GetContainer(string containerName) => client;
+
+        public Task CreateContainerIfNotExistsAsync(string containerName, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 
     private sealed class FakeContainer(Dictionary<string, string> blobs) : BlobContainerClient

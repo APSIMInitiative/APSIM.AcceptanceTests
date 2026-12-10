@@ -40,21 +40,41 @@ public sealed class RunWorkflowTests
             await using var db = new AcceptanceTestsDbContext(options);
             await db.Database.EnsureCreatedAsync();
             var creator = new TestPoolCreator();
-            DateTime before = DateTime.UtcNow.AddSeconds(-1);
+            var containers = new TestBlobContainerProvider();
+            const string dateTime = "2026-10-15T04:03:22";
 
-            IResult result = await PullRequestEndpoints.Open("123", "abc", "author", db, configuration, creator);
+            IResult result = await PullRequestEndpoints.Open(
+                "123", "abc", "author", dateTime, db, configuration, creator, containers, CancellationToken.None);
 
             Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
             Assert.Equal(200, ((IStatusCodeHttpResult)result).StatusCode);
             Assert.Equal("environment-key", creator.AccessKey);
             Assert.NotNull(creator.PoolName);
             Assert.EndsWith("-acceptance-tests-pr-123", creator.PoolName);
-            Assert.True(DateTime.TryParseExact(
-                creator.PoolName[..19], "yyyy-MM-dd-HH-mm-ss", CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTime poolTime));
-            Assert.InRange(poolTime, before.AddSeconds(-1), DateTime.UtcNow);
-            Assert.Equal("123", (await db.PullRequests.SingleAsync()).PullRequestNumber);
-            IResult duplicate = await PullRequestEndpoints.Open("123", "abc", "author", db, configuration, creator);
+            string expectedJobName = "2026-10-15-04-03-22-acceptance-tests-pr-123";
+            string expectedContainerName = $"{expectedJobName}-storage";
+            Assert.Equal(expectedJobName, creator.PoolName);
+            Assert.Equal([expectedContainerName], containers.CreatedContainerNames);
+            AcceptanceJobEntity opened = await db.PullRequests.SingleAsync();
+            Assert.Equal("123", opened.PullRequestNumber);
+            Assert.Equal(expectedJobName, opened.Name);
+            Assert.Equal(DateTime.ParseExact(
+                dateTime, "yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal), opened.StartTime);
+            var response = System.Text.Json.JsonSerializer.SerializeToElement(((IValueHttpResult)result).Value);
+            Assert.Equal(expectedContainerName, response.GetProperty("containerName").GetString());
+
+            IResult mismatchedStart = await PullRequestEndpoints.Start(
+                db, new("123", "abc", ["one"], "2026-10-15T04:03:23"), CancellationToken.None);
+            Assert.Equal(409, ((IStatusCodeHttpResult)mismatchedStart).StatusCode);
+
+            IResult start = await PullRequestEndpoints.Start(
+                db, new("123", "abc", ["one"], dateTime), CancellationToken.None);
+            Assert.Equal(200, ((IStatusCodeHttpResult)start).StatusCode);
+            Assert.Equal(1, await db.PullRequests.CountAsync());
+
+            IResult duplicate = await PullRequestEndpoints.Open(
+                "123", "abc", "author", dateTime, db, configuration, creator, containers, CancellationToken.None);
             Assert.Equal(400, ((IStatusCodeHttpResult)duplicate).StatusCode);
             Assert.Equal(1, creator.CallCount);
         }
@@ -73,16 +93,43 @@ public sealed class RunWorkflowTests
         await using var db = new AcceptanceTestsDbContext(options);
         await db.Database.EnsureCreatedAsync();
         var creator = new TestPoolCreator { Fail = true };
+        var containers = new TestBlobContainerProvider();
         IConfiguration missingKey = new ConfigurationBuilder().Build();
 
         await Assert.ThrowsAsync<InvalidOperationException>(
-            () => PullRequestEndpoints.Open("123", "abc", "author", db, missingKey, creator));
+            () => PullRequestEndpoints.Open(
+                "123", "abc", "author", "2026-10-15T04:03:22", db, missingKey, creator,
+                containers, CancellationToken.None));
         Assert.Null(creator.PoolName);
         IConfiguration configured = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["AzureBatch:PrimaryAccessKey"] = "test-key" })
             .Build();
         await Assert.ThrowsAsync<InvalidOperationException>(
-            () => PullRequestEndpoints.Open("123", "abc", "author", db, configured, creator));
+            () => PullRequestEndpoints.Open(
+                "123", "abc", "author", "2026-10-15T04:03:22", db, configured, creator,
+                containers, CancellationToken.None));
+        Assert.Empty(await db.PullRequests.ToListAsync());
+        Assert.Empty(containers.CreatedContainerNames);
+    }
+
+    [Fact]
+    public async Task OpenDoesNotSaveRecordWhenContainerCreationFails()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>().UseSqlite(connection).Options;
+        await using var db = new AcceptanceTestsDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["AzureBatch:PrimaryAccessKey"] = "test-key" })
+            .Build();
+        var containers = new TestBlobContainerProvider { Fail = true };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => PullRequestEndpoints.Open(
+                "123", "abc", "author", "2026-10-15T04:03:22", db, configuration,
+                new TestPoolCreator(), containers, CancellationToken.None));
+
         Assert.Empty(await db.PullRequests.ToListAsync());
     }
 
@@ -98,13 +145,33 @@ public sealed class RunWorkflowTests
         await using var db = new AcceptanceTestsDbContext(options);
         await db.Database.EnsureCreatedAsync();
         var creator = new TestPoolCreator();
+        var containers = new TestBlobContainerProvider();
 
         IResult result = await PullRequestEndpoints.Open(
-            pullRequest, "abc", "author", db, new ConfigurationBuilder().Build(), creator);
+            pullRequest, "abc", "author", "2026-10-15T04:03:22", db, new ConfigurationBuilder().Build(),
+            creator, containers, CancellationToken.None);
 
         Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
         Assert.Null(creator.PoolName);
+        Assert.Empty(containers.CreatedContainerNames);
         Assert.Empty(await db.PullRequests.ToListAsync());
+    }
+
+    private sealed class TestBlobContainerProvider : IBlobContainerProvider
+    {
+        public List<string> CreatedContainerNames { get; } = [];
+        public bool Fail { get; init; }
+
+        public Azure.Storage.Blobs.BlobContainerClient GetContainer(string containerName) =>
+            throw new NotImplementedException();
+
+        public Task CreateContainerIfNotExistsAsync(string containerName, CancellationToken cancellationToken)
+        {
+            CreatedContainerNames.Add(containerName);
+            if (Fail)
+                throw new InvalidOperationException("Container creation failed.");
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class TestPoolCreator : IAzurePoolCreator
