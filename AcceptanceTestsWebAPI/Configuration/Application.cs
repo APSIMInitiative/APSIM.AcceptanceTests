@@ -5,6 +5,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using AcceptanceTestsWebAPI.Data;
+using AcceptanceTestsWebAPI.Requests;
 using Microsoft.EntityFrameworkCore;
 
 namespace AcceptanceTestsWebAPI.Configuration;
@@ -35,8 +36,29 @@ public class Application
 
         app.UseHttpsRedirection();
         app.UseRateLimiter();
-        //app.UseAuthentication();
-        //app.UseAuthorization();
+        
+        /*
+        app.UseAuthentication();
+        app.UseAuthorization();
+
+        // Replace existing pull-request endpoint mappings with this grouped version.
+        RouteGroupBuilder pullRequestGroup = app.MapGroup("/pullrequest");
+        pullRequestGroup.RequireAuthorization();
+
+        pullRequestGroup.MapPost("/verify", PullRequestEndpoints.Verify);
+        pullRequestGroup.MapPost("/open", PullRequestEndpoints.Open);
+        pullRequestGroup.MapPost("/start", PullRequestEndpoints.Start);
+        pullRequestGroup.MapPost("/complete", PullRequestEndpoints.JobComplete);
+        pullRequestGroup.MapPost("/upload-sas", PullRequestEndpoints.GetUploadSas);
+        pullRequestGroup.MapGet("/{pullRequest}/{commit}", PullRequestEndpoints.Get);
+        pullRequestGroup.MapGet("/database-fetch/{pullRequest}/{commit}/{containerName}",PullRequestEndpoints.GetDatabaseFetch);
+        pullRequestGroup.MapGet("/", PullRequestEndpoints.List);
+
+        RouteGroupBuilder adminGroup = pullRequestGroup.MapGroup(string.Empty);
+        adminGroup.RequireAuthorization("AdminOnly");
+        adminGroup.MapDelete("/{pullRequest}/{commit}", PullRequestEndpoints.Delete);
+        adminGroup.MapDelete("/", PullRequestEndpoints.DeleteAll);
+        */
 
         return app;
     }

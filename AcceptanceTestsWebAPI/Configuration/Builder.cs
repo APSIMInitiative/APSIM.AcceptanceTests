@@ -29,32 +29,13 @@ public class Builder
         builder.Configuration
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Auth:Password"] = Environment.GetEnvironmentVariable("Auth__Password"),
-                ["Auth:Username"] = Environment.GetEnvironmentVariable("Auth__Username"),
-                ["Jwt:Issuer"] = Environment.GetEnvironmentVariable("Jwt__Issuer"),
-                ["Jwt:Audience"] = Environment.GetEnvironmentVariable("Jwt__Audience"),
-                ["Jwt:SigningKey"] = Environment.GetEnvironmentVariable("Jwt__SigningKey"),
-                ["Jwt:TokenExpiryMinutes"] = Environment.GetEnvironmentVariable("Jwt__TokenExpiryMinutes"),
-                ["Verification:BaseUrl"] = Environment.GetEnvironmentVariable("Verification__BaseUrl"),
-                ["Download:BaseUrl"] = Environment.GetEnvironmentVariable("Download__BaseUrl"),
-                ["Download:TokenLifetimeHours"] = Environment.GetEnvironmentVariable("Download__TokenLifetimeHours"),
-                ["Branding:LogoUrl"] = Environment.GetEnvironmentVariable("Branding__LogoUrl")
+                ["Auth:Password"] = Environment.GetEnvironmentVariable("Ava_Auth__Password"),
+                ["Auth:Username"] = Environment.GetEnvironmentVariable("Ava_Auth__Username"),
+                ["Jwt:Issuer"] = Environment.GetEnvironmentVariable("Ava_Jwt__Issuer"),
+                ["Jwt:Audience"] = Environment.GetEnvironmentVariable("Ava_Jwt__Audience"),
+                ["Jwt:SigningKey"] = Environment.GetEnvironmentVariable("Ava_Jwt__SigningKey"),
+                ["Jwt:TokenExpiryMinutes"] = Environment.GetEnvironmentVariable("Ava_Jwt__TokenExpiryMinutes")
             });
-
-/*
-        string jwtIssuer = builder.Configuration["Jwt:Issuer"] ?? throw new InvalidOperationException("Jwt:Issuer is not configured.");
-        string jwtAudience = builder.Configuration["Jwt:Audience"] ?? throw new InvalidOperationException("Jwt:Audience is not configured.");
-        string jwtSigningKey = builder.Configuration["Jwt:SigningKey"] ?? throw new InvalidOperationException("Jwt:SigningKey is not configured.");
-        string verificationBaseUrl = builder.Configuration["Verification:BaseUrl"] ?? throw new InvalidOperationException("Verification:BaseUrl is not configured.");
-        int jwtExpiryMinutes = int.TryParse(builder.Configuration["Jwt:TokenExpiryMinutes"], out var expiryMinutes) ? expiryMinutes : 60;
-        int verificationTokenLifetimeHours = int.TryParse(builder.Configuration["Verification:TokenLifetimeHours"], out var tokenLifetimeHours) ? tokenLifetimeHours : 24;
-        int downloadTokenLifetimeHours = int.TryParse(builder.Configuration["Download:TokenLifetimeHours"], out var configuredDownloadTokenLifetimeHours)
-            ? configuredDownloadTokenLifetimeHours
-            : 48;
-        if (downloadTokenLifetimeHours <= 0)
-        {
-            downloadTokenLifetimeHours = 48;
-        }*/
 
         builder.Services.AddProblemDetails();
         builder.Services.AddEndpointsApiExplorer();
@@ -63,8 +44,7 @@ public class Builder
         builder.Services.Configure<DatabaseFetchOptions>(builder.Configuration.GetSection("DatabaseFetch"));
         builder.Services.AddSingleton<IBlobContainerProvider, AzureBlobContainerProvider>();
         builder.Services.AddSingleton<IDatabaseBlobFetcher, DatabaseBlobFetcher>();
-        // Temporarily disable database downloads; queued fetches will remain pending.
-        // builder.Services.AddHostedService<DatabaseFetchWorker>();
+
         builder.Services.AddSwaggerGen(options =>
         {
             options.SwaggerDoc("v1", new OpenApiInfo
@@ -77,25 +57,38 @@ public class Builder
 
         builder.Services.AddDbContext<AcceptanceTestsDbContext>(options =>
             options.UseSqlite(builder.Configuration.GetConnectionString("AcceptanceTestsDb")));
-/*
-        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-            .AddJwtBearer(options =>
-            {
-                options.TokenValidationParameters = new TokenValidationParameters
-                {
-                    ValidateIssuer = true,
-                    ValidateAudience = true,
-                    ValidateIssuerSigningKey = true,
-                    ValidateLifetime = true,
-                    ValidIssuer = jwtIssuer,
-                    ValidAudience = jwtAudience,
-                    IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSigningKey)),
-                    ClockSkew = TimeSpan.FromMinutes(1)
-                };
-            });
-*/
+
         builder.Services.AddAuthorization();
         builder.Services.AddDataProtection();
+
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
+        {
+            string issuer = builder.Configuration["Jwt:Issuer"] ??
+                throw new InvalidOperationException("Jwt:Issuer is not configured.");
+            string audience = builder.Configuration["Jwt:Audience"] ??
+                throw new InvalidOperationException("Jwt:Audience is not configured.");
+            string signingKey = builder.Configuration["Jwt:SigningKey"] ??
+                throw new InvalidOperationException("Jwt:SigningKey is not configured.");
+
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidIssuer = issuer,
+                ValidateAudience = true,
+                ValidAudience = audience,
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(signingKey)),
+                ValidateLifetime = true,
+                ClockSkew = TimeSpan.FromMinutes(1),
+                RoleClaimType = "role"
+            };
+        });
+
+    builder.Services.AddAuthorization(options =>
+    {
+        options.AddPolicy("AdminOnly", policy =>
+            policy.RequireRole("admin", "developer"));
+    });
 
         builder.Services.AddRateLimiter(options =>
         {
