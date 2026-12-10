@@ -32,24 +32,16 @@ by container name.
 
 1. **Register the pull request.** `GET /api/pr/open` creates the Azure pool,
    initial run record and its storage container for the pull request number,
-   commit, author and UTC timestamp. The API requires this record before a run
-   can start, and the same timestamp must be supplied to the initial start request.
-2. **Start a run.** `POST /api/pr/start` supplies the pull request, commit,
-   timestamp and a non-empty list of distinct job paths. The timestamp
-   determines the Azure job name, and its container name adds `-storage`.
-   `PullRequestEndpoints.Start` validates the request, starts the existing
-   created job on the first run, or creates a new current job for a rerun.
-   It records a task for each path and sets the job to `Running`. The job's
-   fetch state starts in `WaitingForJobs`. The job name (without `-storage`)
-   is stored in `AcceptanceJobEntity.Name`, and its container name is derived
-   from that value. A job name cannot be reused for a run of the same pull
-   request and commit; a running job cannot be started again.
-3. **Get an upload URL.** The workflow calls `POST /api/pr/upload-sas` with
-   the run identity and the `X-Upload-Sas-Key` API secret. The API only issues
-   a URL for the current running attempt. The SAS grants HTTPS create/write
-   access to that run's container for 30 minutes; treat the URL as a bearer
-   credential and keep it out of logs.
-4. **Upload and report each task.** The external runner uploads its output
+   commit, author and UTC timestamp. It requires the `X-Upload-Sas-Key` API
+   secret and returns a container-scoped upload SAS with the response. The API
+   requires this record before a run can start. The SAS expires 60 minutes
+   after issuance and is used for the run's direct uploads.
+2. **Start a run.** `POST /api/pr/start` supplies the run `id` returned by
+   `/api/pr/open` and a non-empty list of job paths. `PullRequestEndpoints.Start`
+   sets the opened run to `Running` and records its task count. The job name
+   (without `-storage`) is stored in `AcceptanceJobEntity.Name`, and its
+   container name is derived from that value.
+3. **Upload and report each task.** The external runner uploads its output
    directly to Azure using the SAS URL, then calls `POST /api/pr/jobcomplete`
    with the same pull request, commit and container name, plus the task path
    and result data. Each distinct task increments the completed count once.
@@ -58,7 +50,7 @@ by container name.
    A task may produce no database, but must report completion only after all
    of its uploads finish. The endpoint requires at least one non-empty `data`
    item, but does not persist `data` or `time`.
-5. **Queue the fetch.** Every 15 seconds, `DatabaseManager` checks running
+4. **Queue the fetch.** Every 15 seconds, `DatabaseManager` checks running
    jobs. When all tasks have reported completion, it closes the API's job
    record and changes the fetch state to `Pending` in one atomic SQLite
    update. This does not close the GitHub pull request. If the manager finds
@@ -69,7 +61,7 @@ by container name.
    and calls `DatabaseBlobFetcher` with the run ID and container name. The
    fetcher lists blobs under `databases/` in that container and downloads
    `.db` files, including those in nested directories.
-6. **Record the outcome.** On success, the worker changes the run to
+5. **Record the outcome.** On success, the worker changes the run to
    `Completed` and stores the number of files downloaded. An empty listing is
    successful and produces a count of zero. On failure it logs the exception,
    records a generic error, and schedules a retry. Call

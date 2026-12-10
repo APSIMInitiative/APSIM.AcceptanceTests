@@ -52,12 +52,16 @@ public class PullRequestEndpoints
         return Results.Ok(new VerifyResponse("ok", token.Token));
     }
 
-    /// <summary>Creates a pull request record for the specified commit.</summary>
+    public sealed record OpenRequest(int PullRequest, string Commit, string Author);
+    public sealed record OpenResponse(string Status, string Token, Guid Id, Uri UploadSas);
+
+    /// <summary>Creates a pull request record and container, returning the initial upload SAS.</summary>
     /// <param name="db">Database context used to create the record.</param>
     /// <param name="pullRequest">Pull request number, such as <c>123</c>.</param>
     /// <param name="commit">Commit hash identifying the revision, such as <c>a1b2c3d</c>.</param>
     /// <param name="author">Author's name, such as <c>octocat</c>.</param>
     /// <param name="dateTime">UTC timestamp in <c>yyyy-MM-ddTHH:mm:ss</c> format.</param>
+    /// <param name="apiKey">The upload-SAS issuance key sent in the request header.</param>
     /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
     /// <param name="poolCreator">Creates the Azure Batch pool.</param>
     /// <param name="containers">Creates the run's Azure Blob Storage container.</param>
@@ -67,6 +71,7 @@ public class PullRequestEndpoints
         string commit,
         string author,
         string dateTime,
+        [FromHeader(Name = "X-Upload-Sas-Key")] string? apiKey,
         [FromHeader(Name = "Authorization")] string? authorizationHeader,
         [FromServices] AcceptanceTestsDbContext db,
         [FromServices] IConfiguration configuration,
@@ -75,6 +80,8 @@ public class PullRequestEndpoints
         [FromServices] SingleUseTokenService singleUseTokenService,
         CancellationToken cancellationToken)
     {
+        if (!IsValidUploadSasApiKey(configuration, apiKey))
+            return Results.Unauthorized();
         IResult? tokenError = await ValidateSingleUseTokenAsync(
             singleUseTokenService,
             authorizationHeader,
@@ -117,6 +124,8 @@ public class PullRequestEndpoints
 
         poolCreator.CreatePool(primaryAccessKey, poolName);
         await containers.CreateContainerIfNotExistsAsync(containerName, cancellationToken);
+        DateTimeOffset uploadSasExpiresOn = DateTimeOffset.UtcNow.Add(UploadSasLifetime);
+        Uri uploadSas = containers.GenerateUploadSasUri(containerName, uploadSasExpiresOn);
 
         AcceptanceJobEntity pr = new()
         {
@@ -125,6 +134,7 @@ public class PullRequestEndpoints
             PullRequestNumber = pullRequest,
             Commit = commit,
             Author = author,
+            OpenTime = parsedDateTime,
             StartTime = parsedDateTime,
             NumberOfTasks = 0,
             NumberOfTasksCompleted = 0,
@@ -137,29 +147,10 @@ public class PullRequestEndpoints
 
         SingleUseTokenService.IssueResult startToken = await singleUseTokenService.IssueAsync(SingleUseTokenService.Purposes.Start, cancellationToken);
 
-        return Results.Ok(new OpenResponse("ok", containerName, startToken.Token, startToken.ExpiresOn));
+        return Results.Ok(new OpenResponse("ok", startToken.Token, pr.Id, uploadSas));
     }
 
-    /// <summary>Requests a short-lived, upload-only SAS URL for the current run's container.</summary>
-    public sealed record UploadSasJSON(string PullRequest, string Commit, string ContainerName);
-
-    /// <summary>Returns a short-lived container SAS URL for uploading run outputs.</summary>
-    public sealed record UploadSasResponse(Uri UploadUri, DateTimeOffset ExpiresOn);
-
-    /// <summary>Issues a container-scoped SAS URL to the authenticated workflow for a running attempt.</summary>
-    /// <param name="request">The pull request, commit and container identifying the run.</param>
-    /// <param name="apiKey">The upload-SAS issuance key sent in the request header.</param>
-    /// <param name="db">Database context used to verify the current run.</param>
-    /// <param name="configuration">Configuration containing the upload-SAS issuance key.</param>
-    /// <param name="containers">Creates the upload SAS URL.</param>
-    /// <param name="cancellationToken">Cancels the database query.</param>
-    public static async Task<IResult> GetUploadSas(
-        [FromBody] UploadSasJSON request,
-        [FromHeader(Name = "X-Upload-Sas-Key")] string? apiKey,
-        [FromServices] AcceptanceTestsDbContext db,
-        [FromServices] IConfiguration configuration,
-        [FromServices] IBlobContainerProvider containers,
-        CancellationToken cancellationToken)
+    private static bool IsValidUploadSasApiKey(IConfiguration configuration, string? apiKey)
     {
         string? configuredApiKey = configuration["UploadSas:ApiKey"];
         if (string.IsNullOrWhiteSpace(configuredApiKey))
@@ -167,41 +158,16 @@ public class PullRequestEndpoints
         if (configuredApiKey.Length < 32)
             throw new InvalidOperationException("UploadSas:ApiKey must be at least 32 characters long.");
 
-        if (string.IsNullOrEmpty(apiKey) ||
-            !CryptographicOperations.FixedTimeEquals(
-                Encoding.UTF8.GetBytes(apiKey), Encoding.UTF8.GetBytes(configuredApiKey)))
-            return Results.Unauthorized();
-
-        if (string.IsNullOrWhiteSpace(request.PullRequest) ||
-            string.IsNullOrWhiteSpace(request.Commit) ||
-            string.IsNullOrWhiteSpace(request.ContainerName) ||
-            !request.ContainerName.EndsWith("-storage", StringComparison.Ordinal))
-            return Results.BadRequest(new { status = "A valid pull request, commit and container name are required" });
-
-        string jobName = request.ContainerName[..^"-storage".Length];
-        if (string.IsNullOrEmpty(jobName))
-            return Results.BadRequest(new { status = "A valid pull request, commit and container name are required" });
-
-        AcceptanceJobEntity? run = await db.CurrentPullRequests.AsNoTracking().FirstOrDefaultAsync(
-            row => row.Name == jobName &&
-                row.PullRequestNumber == request.PullRequest &&
-                row.Commit == request.Commit,
-            cancellationToken);
-        if (run == null)
-            return Results.NotFound(new { status = "Current run not found" });
-        if (run.Status != PullRequestStatus.Running)
-            return Results.Conflict(new { status = "The run is not currently running" });
-
-        DateTimeOffset expiresOn = DateTimeOffset.UtcNow.Add(UploadSasLifetime);
-        Uri uploadUri = containers.GenerateUploadSasUri(request.ContainerName, expiresOn);
-        return Results.Ok(new UploadSasResponse(uploadUri, expiresOn));
+        return !string.IsNullOrEmpty(apiKey) &&
+            CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(apiKey), Encoding.UTF8.GetBytes(configuredApiKey));
     }
 
-    /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
+    /// <summary>Identifies the run to start and the job paths it will execute.</summary>
     public sealed record StartJSON(Guid id, string[] Paths);
 
     /// <summary>Starts an acceptance job for a pull request and records its task paths.</summary>
-    /// <param name="request">Request containing the pull request, commit, distinct job paths and UTC start timestamp.</param>
+    /// <param name="request">Request containing the run ID returned by Open and its job paths.</param>
     /// <param name="db">Database context used to update the record.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     public async static Task<IResult> Start(
@@ -228,7 +194,10 @@ public class PullRequestEndpoints
         if (request.Paths.Any(string.IsNullOrWhiteSpace))
             return Results.BadRequest(new { status = "Json fragment contains an invalid job path" });
 
-        AcceptanceJobEntity? pr = await db.CurrentPullRequests.FirstOrDefaultAsync(
+        if (request.Paths.Distinct(StringComparer.Ordinal).Count() != request.Paths.Length)
+            return Results.BadRequest(new { status = "Job paths must be unique within a run" });
+
+        AcceptanceJobEntity? pr = await db.CurrentPullRequests.AsNoTracking().FirstOrDefaultAsync(
             row => row.Id == request.id,
             cancellationToken);
 
@@ -238,13 +207,24 @@ public class PullRequestEndpoints
         if (pr.Status == PullRequestStatus.Running)
             return Results.Conflict(new { status = $"Pull Request with id {request.id} is already running" });
 
-        //Everything looks good, try updating the database now
-        pr.NumberOfTasks = request.Paths.Length;
-        pr.NumberOfTasksCompleted = 0;
-        pr.StartTime = DateTime.UtcNow;
-        pr.Status = PullRequestStatus.Running;
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         try
         {
+            int started = await db.CurrentPullRequests
+                .Where(row => row.Id == request.id && row.Status == pr.Status)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(row => row.NumberOfTasks, request.Paths.Length)
+                    .SetProperty(row => row.NumberOfTasksCompleted, 0)
+                    .SetProperty(row => row.StartTime, DateTime.UtcNow)
+                    .SetProperty(row => row.Status, PullRequestStatus.Running), cancellationToken);
+            if (started == 0)
+                return Results.Conflict(new { status = $"Pull Request with id {request.id} is already running" });
+
+            db.Tasks.AddRange(request.Paths.Select(path => new AcceptanceTaskEntity
+            {
+                RunId = request.id,
+                Path = path
+            }));
             await db.SaveChangesAsync(cancellationToken);
         }
         catch (DbUpdateException)

@@ -65,6 +65,9 @@ namespace AcceptanceTestsWebAPI.Migrations
                     b.Property<int>("NumberOfTasksCompleted")
                         .HasColumnType("INTEGER");
 
+                    b.Property<DateTime>("OpenTime")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("PullRequestNumber")
                         .IsRequired()
                         .HasColumnType("TEXT");

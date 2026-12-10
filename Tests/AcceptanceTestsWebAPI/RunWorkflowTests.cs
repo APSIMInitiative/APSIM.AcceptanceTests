@@ -19,6 +19,8 @@ namespace Tests.AcceptanceTestsWebAPI;
 /// <summary>Exercises run completion, idempotency, fetch queuing and worker recovery.</summary>
 public sealed class RunWorkflowTests
 {
+    private const string UploadSasApiKey = "test-issuance-key-that-is-at-least-32-chars";
+
     [Fact]
     public async Task OpenUsesEnvironmentConfigurationAndCreatesPoolBeforeSaving()
     {
@@ -30,7 +32,8 @@ public sealed class RunWorkflowTests
             IConfiguration configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
-                    ["AzureBatch:PrimaryAccessKey"] = "settings-key"
+                    ["AzureBatch:PrimaryAccessKey"] = "settings-key",
+                    ["UploadSas:ApiKey"] = UploadSasApiKey
                 })
                 .AddEnvironmentVariables(prefix)
                 .Build();
@@ -43,8 +46,15 @@ public sealed class RunWorkflowTests
             var containers = new TestBlobContainerProvider();
             const string dateTime = "2026-10-15T04:03:22";
 
+            IResult unauthorized = await PullRequestEndpoints.Open(
+                "123", "abc", "author", dateTime, null, db, configuration, creator, containers, CancellationToken.None);
+            Assert.Equal(401, ((IStatusCodeHttpResult)unauthorized).StatusCode);
+            Assert.Null(creator.PoolName);
+
+            DateTimeOffset requestedAt = DateTimeOffset.UtcNow;
             IResult result = await PullRequestEndpoints.Open(
-                "123", "abc", "author", dateTime, db, configuration, creator, containers, CancellationToken.None);
+                "123", "abc", "author", dateTime, UploadSasApiKey, db, configuration, creator, containers,
+                CancellationToken.None);
 
             Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
             Assert.Equal(200, ((IStatusCodeHttpResult)result).StatusCode);
@@ -55,6 +65,7 @@ public sealed class RunWorkflowTests
             string expectedContainerName = $"{expectedJobName}-storage";
             Assert.Equal(expectedJobName, creator.PoolName);
             Assert.Equal([expectedContainerName], containers.CreatedContainerNames);
+            Assert.Equal(expectedContainerName, containers.GeneratedContainerName);
             AcceptanceJobEntity opened = await db.PullRequests.SingleAsync();
             Assert.Equal("123", opened.PullRequestNumber);
             Assert.Equal(expectedJobName, opened.Name);
@@ -64,19 +75,21 @@ public sealed class RunWorkflowTests
             var response = System.Text.Json.JsonSerializer.SerializeToElement(
                 ((IValueHttpResult)result).Value,
                 new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
-            Assert.Equal(expectedContainerName, response.GetProperty("containerName").GetString());
-
-            IResult mismatchedStart = await PullRequestEndpoints.Start(
-                db, new("123", "abc", ["one"], "2026-10-15T04:03:23"), CancellationToken.None);
-            Assert.Equal(409, ((IStatusCodeHttpResult)mismatchedStart).StatusCode);
+            Assert.Equal(opened.Id.ToString(), response.GetProperty("id").GetString());
+            Assert.Equal(containers.UploadUri?.ToString(), response.GetProperty("uploadSas").GetString());
+            Assert.InRange(
+                containers.UploadSasExpiresOn!.Value,
+                requestedAt.AddMinutes(59),
+                requestedAt.AddMinutes(61));
 
             IResult start = await PullRequestEndpoints.Start(
-                db, new("123", "abc", ["one"], dateTime), CancellationToken.None);
+                new(opened.Id, ["one"]), db, CancellationToken.None);
             Assert.Equal(200, ((IStatusCodeHttpResult)start).StatusCode);
             Assert.Equal(1, await db.PullRequests.CountAsync());
 
             IResult duplicate = await PullRequestEndpoints.Open(
-                "123", "abc", "author", dateTime, db, configuration, creator, containers, CancellationToken.None);
+                "123", "abc", "author", dateTime, UploadSasApiKey, db, configuration, creator, containers,
+                CancellationToken.None);
             Assert.Equal(400, ((IStatusCodeHttpResult)duplicate).StatusCode);
             Assert.Equal(1, creator.CallCount);
         }
@@ -96,19 +109,25 @@ public sealed class RunWorkflowTests
         await db.Database.EnsureCreatedAsync();
         var creator = new TestPoolCreator { Fail = true };
         var containers = new TestBlobContainerProvider();
-        IConfiguration missingKey = new ConfigurationBuilder().Build();
+        IConfiguration missingKey = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["UploadSas:ApiKey"] = UploadSasApiKey })
+            .Build();
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => PullRequestEndpoints.Open(
-                "123", "abc", "author", "2026-10-15T04:03:22", db, missingKey, creator,
+                "123", "abc", "author", "2026-10-15T04:03:22", UploadSasApiKey, db, missingKey, creator,
                 containers, CancellationToken.None));
         Assert.Null(creator.PoolName);
         IConfiguration configured = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["AzureBatch:PrimaryAccessKey"] = "test-key" })
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AzureBatch:PrimaryAccessKey"] = "test-key",
+                ["UploadSas:ApiKey"] = UploadSasApiKey
+            })
             .Build();
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => PullRequestEndpoints.Open(
-                "123", "abc", "author", "2026-10-15T04:03:22", db, configured, creator,
+                "123", "abc", "author", "2026-10-15T04:03:22", UploadSasApiKey, db, configured, creator,
                 containers, CancellationToken.None));
         Assert.Empty(await db.PullRequests.ToListAsync());
         Assert.Empty(containers.CreatedContainerNames);
@@ -123,13 +142,17 @@ public sealed class RunWorkflowTests
         await using var db = new AcceptanceTestsDbContext(options);
         await db.Database.EnsureCreatedAsync();
         var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["AzureBatch:PrimaryAccessKey"] = "test-key" })
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AzureBatch:PrimaryAccessKey"] = "test-key",
+                ["UploadSas:ApiKey"] = UploadSasApiKey
+            })
             .Build();
         var containers = new TestBlobContainerProvider { Fail = true };
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => PullRequestEndpoints.Open(
-                "123", "abc", "author", "2026-10-15T04:03:22", db, configuration,
+                "123", "abc", "author", "2026-10-15T04:03:22", UploadSasApiKey, db, configuration,
                 new TestPoolCreator(), containers, CancellationToken.None));
 
         Assert.Empty(await db.PullRequests.ToListAsync());
@@ -149,8 +172,11 @@ public sealed class RunWorkflowTests
         var creator = new TestPoolCreator();
         var containers = new TestBlobContainerProvider();
 
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["UploadSas:ApiKey"] = UploadSasApiKey })
+            .Build();
         IResult result = await PullRequestEndpoints.Open(
-            pullRequest, "abc", "author", "2026-10-15T04:03:22", db, new ConfigurationBuilder().Build(),
+            pullRequest, "abc", "author", "2026-10-15T04:03:22", UploadSasApiKey, db, configuration,
             creator, containers, CancellationToken.None);
 
         Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
@@ -164,6 +190,7 @@ public sealed class RunWorkflowTests
         public List<string> CreatedContainerNames { get; } = [];
         public bool Fail { get; init; }
         public string? GeneratedContainerName { get; private set; }
+        public DateTimeOffset? UploadSasExpiresOn { get; private set; }
         public Uri? UploadUri { get; private set; }
 
         public Azure.Storage.Blobs.BlobContainerClient GetContainer(string containerName) =>
@@ -180,6 +207,7 @@ public sealed class RunWorkflowTests
         public Uri GenerateUploadSasUri(string containerName, DateTimeOffset expiresOn)
         {
             GeneratedContainerName = containerName;
+            UploadSasExpiresOn = expiresOn;
             UploadUri = new Uri($"https://storage.example/{containerName}?sig=test");
             return UploadUri;
         }
@@ -332,7 +360,7 @@ public sealed class RunWorkflowTests
         using (var previousScope = fixture.Services.CreateScope())
         {
             var previousDb = previousScope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
-            (await previousDb.PullRequests.SingleAsync()).StartTime = DateTime.Now.AddHours(-2);
+            (await previousDb.PullRequests.SingleAsync()).StartTime = DateTime.UtcNow.AddHours(-2);
             await previousDb.SaveChangesAsync();
         }
         await fixture.StartAsync("run-two", ["one"]);
@@ -344,8 +372,8 @@ public sealed class RunWorkflowTests
         using var scope = fixture.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
         IResult result = await PullRequestEndpoints.Start(
-            db, new("123", "abc", ["one"], fixture.GetDateTime("run-one")), CancellationToken.None);
-        Assert.Equal(409, ((IStatusCodeHttpResult)result).StatusCode);
+            new(fixture.GetRunId("run-one"), ["one"]), db, CancellationToken.None);
+        Assert.Equal(404, ((IStatusCodeHttpResult)result).StatusCode);
         Assert.Equal(2, await db.PullRequests.CountAsync(row => row.Name != string.Empty));
     }
 
@@ -365,79 +393,6 @@ public sealed class RunWorkflowTests
         Assert.Equal(409, ((IStatusCodeHttpResult)result).StatusCode);
         AcceptanceJobEntity run = await db.PullRequests.SingleAsync(row => row.Name != string.Empty);
         Assert.Equal(0, run.NumberOfTasksCompleted);
-    }
-
-    [Fact]
-    public async Task UploadSasRequiresApiKeyAndCurrentRunningRun()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await fixture.StartAsync("run-one", ["one"]);
-        using var scope = fixture.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
-        var containers = new TestBlobContainerProvider();
-        IConfiguration configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["UploadSas:ApiKey"] = "test-issuance-key-that-is-at-least-32-chars"
-            })
-            .Build();
-        var request = new PullRequestEndpoints.UploadSasJSON(
-            "123", "abc", fixture.GetContainerName("run-one"));
-
-        IResult unauthorized = await PullRequestEndpoints.GetUploadSas(
-            request, "wrong-key", db, configuration, containers, CancellationToken.None);
-        Assert.Equal(401, ((IStatusCodeHttpResult)unauthorized).StatusCode);
-        Assert.Null(containers.GeneratedContainerName);
-
-        IResult unknownRun = await PullRequestEndpoints.GetUploadSas(
-            request with { ContainerName = "unknown-storage" },
-            "test-issuance-key-that-is-at-least-32-chars",
-            db,
-            configuration,
-            containers,
-            CancellationToken.None);
-        Assert.Equal(404, ((IStatusCodeHttpResult)unknownRun).StatusCode);
-        Assert.Null(containers.GeneratedContainerName);
-
-        DateTimeOffset requestedAt = DateTimeOffset.UtcNow;
-        IResult result = await PullRequestEndpoints.GetUploadSas(
-            request,
-            "test-issuance-key-that-is-at-least-32-chars",
-            db,
-            configuration,
-            containers,
-            CancellationToken.None);
-
-        Assert.Equal(200, ((IStatusCodeHttpResult)result).StatusCode);
-        Assert.Equal(request.ContainerName, containers.GeneratedContainerName);
-        var response = System.Text.Json.JsonSerializer.SerializeToElement(
-            ((IValueHttpResult)result).Value,
-            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
-        Assert.Equal(containers.UploadUri?.ToString(), response.GetProperty("uploadUri").GetString());
-        Assert.InRange(
-            response.GetProperty("expiresOn").GetDateTimeOffset(),
-            requestedAt.AddMinutes(29),
-            requestedAt.AddMinutes(30).AddSeconds(1));
-    }
-
-    [Fact]
-    public async Task UploadSasRejectsShortConfiguredApiKey()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await fixture.StartAsync("run-one", ["one"]);
-        using var scope = fixture.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
-        IConfiguration configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["UploadSas:ApiKey"] = "too-short" })
-            .Build();
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() => PullRequestEndpoints.GetUploadSas(
-            new("123", "abc", fixture.GetContainerName("run-one")),
-            "too-short",
-            db,
-            configuration,
-            new TestBlobContainerProvider(),
-            CancellationToken.None));
     }
 
     [Fact]
@@ -505,14 +460,16 @@ public sealed class RunWorkflowTests
         await fixture.StartAsync("run-one", ["one"]);
         await fixture.CompleteAsync("run-one", "one");
         await fixture.ManageAsync();
+        await fixture.PrepareRunAsync("run-two");
 
         int?[] results = await Task.WhenAll(fixture.StartStatusAsync("run-two", ["one"]),
-            fixture.StartStatusAsync("run-three", ["one"]));
+            fixture.StartStatusAsync("run-two", ["one"]));
         Assert.Single(results, status => status == 200);
-        Assert.All(results, status => Assert.Contains(status, new int?[] { 200, 400, 409 }));
+        Assert.Single(results, status => status == 409);
         using var scope = fixture.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
         Assert.Equal(2, await db.PullRequests.CountAsync());
+        Assert.Single(await db.Tasks.Where(task => task.RunId == fixture.GetRunId("run-two")).ToListAsync());
         Assert.Single(await db.CurrentPullRequests.ToListAsync());
     }
 
@@ -521,9 +478,9 @@ public sealed class RunWorkflowTests
     {
         await using var fixture = await Fixture.CreateAsync();
         int?[] results = await Task.WhenAll(fixture.StartStatusAsync("run-one", ["one"]),
-            fixture.StartStatusAsync("run-two", ["one"]));
+            fixture.StartStatusAsync("run-one", ["one"]));
         Assert.Single(results, status => status == 200);
-        Assert.All(results, status => Assert.Contains(status, new int?[] { 200, 400, 409 }));
+        Assert.Single(results, status => status == 409);
         using var scope = fixture.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
         Assert.Single(await db.PullRequests.ToListAsync());
@@ -552,7 +509,7 @@ public sealed class RunWorkflowTests
         using (var scope = fixture.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
-            (await db.PullRequests.SingleAsync()).StartTime = DateTime.Now.AddHours(-2);
+            (await db.PullRequests.SingleAsync()).StartTime = DateTime.UtcNow.AddHours(-2);
             await db.SaveChangesAsync();
         }
         await fixture.ManageAsync();
@@ -573,6 +530,7 @@ public sealed class RunWorkflowTests
         {
             var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
             var run = await db.PullRequests.SingleAsync();
+            run.Name = string.Empty;
             run.Status = PullRequestStatus.Running;
             run.NumberOfTasks = 1;
             run.NumberOfTasksCompleted = 1;
@@ -594,141 +552,71 @@ public sealed class RunWorkflowTests
         using var scope = fixture.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
         IResult result = await PullRequestEndpoints.Start(
-            db, new("123", "abc", ["one", "one"], fixture.GetDateTime("run-one")), CancellationToken.None);
+            new(fixture.GetRunId("run-one"), ["one", "one"]), db, CancellationToken.None);
         Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
-        Assert.False(await db.PullRequests.AnyAsync(row => row.Name != string.Empty));
-    }
-
-    [Theory]
-    [InlineData("""{"pullRequest":"","commit":"","paths":null,"datetime":""}""")]
-    [InlineData("""{"pullRequest":"","commit":"","paths":[],"datetime":""}""")]
-    public async Task StartReportsAllMissingFields(string json)
-    {
-        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>()
-            .UseSqlite("Data Source=:memory:")
-            .Options;
-        await using var db = new AcceptanceTestsDbContext(options);
-        var request = System.Text.Json.JsonSerializer.Deserialize<PullRequestEndpoints.StartJSON>(
-            json, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
-        Assert.NotNull(request);
-
-        IResult result = await PullRequestEndpoints.Start(db, request, CancellationToken.None);
-
-        Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
-        var response = System.Text.Json.JsonSerializer.SerializeToElement(((IValueHttpResult)result).Value);
-        Assert.Equal(
-            new[]
-            {
-                "Json fragment missing pullRequest number",
-                "Json fragment missing commit hash",
-                "A non-empty list of job paths is required",
-                "Json fragment missing dateTime string"
-            },
-            response.GetProperty("status").EnumerateArray().Select(error => error.GetString()));
+        Assert.Empty(await db.Tasks.ToListAsync());
     }
 
     [Fact]
-    public async Task StartReportsInvalidAndDuplicatePathsAlongsideInvalidDateTime()
+    public async Task StartRejectsMissingRunIdAndPaths()
     {
-        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>()
-            .UseSqlite("Data Source=:memory:")
-            .Options;
-        await using var db = new AcceptanceTestsDbContext(options);
+        await using var fixture = await Fixture.CreateAsync();
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
 
-        IResult result = await PullRequestEndpoints.Start(
-            db, new("123", "abc", ["", ""], "not-a-date"), CancellationToken.None);
+        IResult missingId = await PullRequestEndpoints.Start(
+            new(Guid.Empty, ["one"]), db, CancellationToken.None);
+        IResult missingPaths = await PullRequestEndpoints.Start(
+            new(fixture.GetRunId("run-one"), []), db, CancellationToken.None);
 
-        Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
-        var response = System.Text.Json.JsonSerializer.SerializeToElement(((IValueHttpResult)result).Value);
-        Assert.Equal(
-            new[]
-            {
-                "A non-empty list of job paths is required",
-                "Job paths must be unique within a run",
-                "dateTime must be a UTC timestamp in yyyy-MM-ddTHH:mm:ss format"
-            },
-            response.GetProperty("status").EnumerateArray().Select(error => error.GetString()));
-    }
-
-    [Theory]
-    [InlineData("2026-10-15T04:03:22Z")]
-    [InlineData("2026-10-15T04:03:22+00:00")]
-    [InlineData("2026-10-15T04:03:22-04:00")]
-    [InlineData("2026-10-15T04:03:22.123456")]
-    [InlineData("not-a-date")]
-    public async Task StartRejectsNonUtcIsoDateTime(string dateTime)
-    {
-        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>()
-            .UseSqlite("Data Source=:memory:")
-            .Options;
-        await using var db = new AcceptanceTestsDbContext(options);
-
-        IResult result = await PullRequestEndpoints.Start(
-            db, new("123", "abc", ["one"], dateTime), CancellationToken.None);
-
-        Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
+        Assert.Equal(400, ((IStatusCodeHttpResult)missingId).StatusCode);
+        Assert.Equal(400, ((IStatusCodeHttpResult)missingPaths).StatusCode);
     }
 
     [Fact]
-    public async Task StartAcceptsUtcIsoDateTimeWithoutSuffix()
+    public async Task StartRejectsEmptyJobPaths()
     {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>()
-            .UseSqlite(connection)
-            .Options;
-        await using var db = new AcceptanceTestsDbContext(options);
-        await db.Database.EnsureCreatedAsync();
-        db.PullRequests.Add(new AcceptanceJobEntity
-        {
-            Id = Guid.NewGuid(),
-            PullRequestNumber = "123",
-            Commit = "abc",
-            Author = "test"
-        });
-        await db.SaveChangesAsync();
+        await using var fixture = await Fixture.CreateAsync();
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
 
         IResult result = await PullRequestEndpoints.Start(
-            db, new("123", "abc", ["one"], "2026-10-15T04:03:22"), CancellationToken.None);
+            new(fixture.GetRunId("run-one"), [""]), db, CancellationToken.None);
+
+        Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
+        Assert.Empty(await db.Tasks.ToListAsync());
+    }
+
+    [Fact]
+    public async Task StartStartsOpenedRunAndPersistsItsJobPaths()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
+        Guid runId = fixture.GetRunId("run-one");
+
+        IResult result = await PullRequestEndpoints.Start(
+            new(runId, ["one", "two"]), db, CancellationToken.None);
 
         Assert.Equal(200, ((IStatusCodeHttpResult)result).StatusCode);
+        AcceptanceJobEntity run = await db.PullRequests.SingleAsync();
+        Assert.Equal(PullRequestStatus.Running, run.Status);
+        Assert.Equal(2, run.NumberOfTasks);
+        Assert.Equal(["one", "two"], await db.Tasks.Where(task => task.RunId == runId)
+            .OrderBy(task => task.Path).Select(task => task.Path).ToArrayAsync());
     }
 
     [Fact]
-    public async Task StartRejectsAJobNameAlreadyUsedByAnotherCommit()
+    public async Task StartReturnsNotFoundForUnknownRunId()
     {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>()
-            .UseSqlite(connection)
-            .Options;
-        await using var db = new AcceptanceTestsDbContext(options);
-        await db.Database.EnsureCreatedAsync();
-        db.PullRequests.AddRange(
-            new AcceptanceJobEntity
-            {
-                Id = Guid.NewGuid(),
-                PullRequestNumber = "123",
-                Commit = "abc",
-                Author = "test"
-            },
-            new AcceptanceJobEntity
-            {
-                Id = Guid.NewGuid(),
-                PullRequestNumber = "123",
-                Commit = "def",
-                Author = "test"
-            });
-        await db.SaveChangesAsync();
+        await using var fixture = await Fixture.CreateAsync();
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
 
-        IResult first = await PullRequestEndpoints.Start(
-            db, new("123", "abc", ["one"], "2026-10-15T04:03:22"), CancellationToken.None);
-        IResult duplicate = await PullRequestEndpoints.Start(
-            db, new("123", "def", ["one"], "2026-10-15T04:03:22"), CancellationToken.None);
+        IResult result = await PullRequestEndpoints.Start(
+            new(Guid.NewGuid(), ["one"]), db, CancellationToken.None);
 
-        Assert.Equal(200, ((IStatusCodeHttpResult)first).StatusCode);
-        Assert.Equal(409, ((IStatusCodeHttpResult)duplicate).StatusCode);
-        Assert.Equal(1, await db.PullRequests.CountAsync(row => row.Name != string.Empty));
+        Assert.Equal(404, ((IStatusCodeHttpResult)result).StatusCode);
     }
 
     [Fact]
@@ -907,6 +795,8 @@ public sealed class RunWorkflowTests
     {
         private readonly string directory = Path.Combine(Path.GetTempPath(), "ava-tests-" + Guid.NewGuid().ToString("N"));
         private readonly ConcurrentDictionary<string, string> dateTimes = new();
+        private readonly ConcurrentDictionary<string, Guid> runIds = new();
+        private readonly SemaphoreSlim runCreationLock = new(1, 1);
         private int nextDateTime;
         public ServiceProvider Services { get; private set; } = null!;
 
@@ -921,15 +811,22 @@ public sealed class RunWorkflowTests
             using var scope = fixture.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
             await db.Database.MigrateAsync();
+            Guid runId = Guid.NewGuid();
+            DateTime openedAt = ParseDateTime(fixture.GetDateTime("run-one"));
             db.PullRequests.Add(new AcceptanceJobEntity
             {
-                Id = Guid.NewGuid(),
+                Id = runId,
+                Name = PullRequestUtility.CreateName("123", openedAt),
                 PullRequestNumber = "123",
                 Commit = "abc",
                 Author = "test",
-                Status = PullRequestStatus.Created
+                Status = PullRequestStatus.Created,
+                OpenTime = openedAt,
+                StartTime = openedAt,
+                EndTime = openedAt
             });
             await db.SaveChangesAsync();
+            fixture.runIds["run-one"] = runId;
             return fixture;
         }
 
@@ -940,12 +837,52 @@ public sealed class RunWorkflowTests
 
         public async Task<int?> StartStatusAsync(string container, string[] paths)
         {
+            Guid runId = await PrepareRunAsync(container);
             using var scope = Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
             IResult result = await PullRequestEndpoints.Start(
-                db, new("123", "abc", paths, GetDateTime(container)), CancellationToken.None);
+                new(runId, paths), db, CancellationToken.None);
             return ((IStatusCodeHttpResult)result).StatusCode;
         }
+
+        public async Task<Guid> PrepareRunAsync(string key)
+        {
+            if (runIds.TryGetValue(key, out Guid existingId))
+                return existingId;
+
+            await runCreationLock.WaitAsync();
+            try
+            {
+                if (runIds.TryGetValue(key, out existingId))
+                    return existingId;
+
+                DateTime openedAt = ParseDateTime(GetDateTime(key));
+                Guid runId = Guid.NewGuid();
+                using var scope = Services.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
+                db.PullRequests.Add(new AcceptanceJobEntity
+                {
+                    Id = runId,
+                    Name = PullRequestUtility.CreateName("123", openedAt),
+                    PullRequestNumber = "123",
+                    Commit = "abc",
+                    Author = "test",
+                    Status = PullRequestStatus.Created,
+                    OpenTime = openedAt,
+                    StartTime = openedAt,
+                    EndTime = openedAt
+                });
+                await db.SaveChangesAsync();
+                runIds[key] = runId;
+                return runId;
+            }
+            finally
+            {
+                runCreationLock.Release();
+            }
+        }
+
+        public Guid GetRunId(string key) => runIds[key];
 
         public async Task<int?> CompleteAsync(string container, string path)
         {
@@ -960,17 +897,18 @@ public sealed class RunWorkflowTests
 
         public string GetDateTime(string key) => dateTimes.GetOrAdd(
             key,
-            _ => new DateTime(2026, 10, 15, 4, 3, 22, DateTimeKind.Utc)
-                .AddSeconds(Interlocked.Increment(ref nextDateTime))
+            _ => DateTime.UtcNow.AddMinutes(1).AddSeconds(Interlocked.Increment(ref nextDateTime))
                 .ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture));
 
         public string GetJobName(string key) => PullRequestUtility.CreateName(
             "123",
-            DateTime.ParseExact(
-                GetDateTime(key),
-                "yyyy-MM-dd'T'HH:mm:ss",
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal));
+            ParseDateTime(GetDateTime(key)));
+
+        private static DateTime ParseDateTime(string dateTime) => DateTime.ParseExact(
+            dateTime,
+            "yyyy-MM-dd'T'HH:mm:ss",
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
 
         public string GetContainerName(string key) => $"{GetJobName(key)}-storage";
 

@@ -49,7 +49,6 @@ public class Application
         pullRequestGroup.MapPost("/open", PullRequestEndpoints.Open);
         pullRequestGroup.MapPost("/start", PullRequestEndpoints.Start);
         pullRequestGroup.MapPost("/complete", PullRequestEndpoints.JobComplete);
-        pullRequestGroup.MapPost("/upload-sas", PullRequestEndpoints.GetUploadSas);
         pullRequestGroup.MapGet("/{pullRequest}/{commit}", PullRequestEndpoints.Get);
         pullRequestGroup.MapGet("/database-fetch/{pullRequest}/{commit}/{containerName}",PullRequestEndpoints.GetDatabaseFetch);
         pullRequestGroup.MapGet("/", PullRequestEndpoints.List);
