@@ -91,6 +91,9 @@ public sealed class DatabaseBlobFetcherTests
 
         public Task CreateContainerIfNotExistsAsync(string containerName, CancellationToken cancellationToken) =>
             Task.CompletedTask;
+
+        public Uri GenerateUploadSasUri(string containerName, DateTimeOffset expiresOn) =>
+            throw new NotSupportedException("SAS generation is not used by blob fetcher tests.");
     }
 
     private sealed class FakeContainer(Dictionary<string, string> blobs) : BlobContainerClient

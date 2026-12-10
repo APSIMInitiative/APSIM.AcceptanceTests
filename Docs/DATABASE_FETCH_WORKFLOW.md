@@ -44,16 +44,21 @@ by container name.
    is stored in `AcceptanceJobEntity.Name`, and its container name is derived
    from that value. A job name cannot be reused for a run of the same pull
    request and commit; a running job cannot be started again.
-3. **Upload and report each task.** The external runner uploads its output
-   to Azure, then calls `POST /api/pr/jobcomplete` with the same pull request,
-   commit and container name, plus the task path and result data. Each distinct
-   task increments the completed count once. Repeating a completed task's
-   notification is safe while that run is still current; unknown paths and
-   notifications for a superseded run are rejected. A task may produce no
-   database, but must report completion only after all of its uploads finish.
-   The endpoint requires at least one non-empty `data` item, but does not
-   persist `data` or `time`.
-4. **Queue the fetch.** Every 15 seconds, `DatabaseManager` checks running
+3. **Get an upload URL.** The workflow calls `POST /api/pr/upload-sas` with
+   the run identity and the `X-Upload-Sas-Key` API secret. The API only issues
+   a URL for the current running attempt. The SAS grants HTTPS create/write
+   access to that run's container for 30 minutes; treat the URL as a bearer
+   credential and keep it out of logs.
+4. **Upload and report each task.** The external runner uploads its output
+   directly to Azure using the SAS URL, then calls `POST /api/pr/jobcomplete`
+   with the same pull request, commit and container name, plus the task path
+   and result data. Each distinct task increments the completed count once.
+   Repeating a completed task's notification is safe while that run is still
+   current; unknown paths and notifications for a superseded run are rejected.
+   A task may produce no database, but must report completion only after all
+   of its uploads finish. The endpoint requires at least one non-empty `data`
+   item, but does not persist `data` or `time`.
+5. **Queue the fetch.** Every 15 seconds, `DatabaseManager` checks running
    jobs. When all tasks have reported completion, it closes the API's job
    record and changes the fetch state to `Pending` in one atomic SQLite
    update. This does not close the GitHub pull request. If the manager finds
@@ -126,6 +131,9 @@ exception details.
 - `AzureBlobContainerProvider` authenticates with the configured storage
   account key, which grants the API access to create containers and list/read
   blobs. Rotate the key through the storage account when needed.
+- Configure `UploadSas:ApiKey` with the `UploadSas__ApiKey` environment
+  variable, and store the same separate issuance key as a GitHub Actions
+  secret. The API key is not the Azure storage account key.
 - The fetcher lists the `databases/` prefix and selects `.db` extensions
   case-insensitively. For example, `databases/wheat/results.db` is saved as
   `<download-root>/<run-id>/wheat/results.db`.

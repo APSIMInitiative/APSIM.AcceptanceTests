@@ -41,6 +41,7 @@ Pool creation must succeed before the initial job record is saved.
 | GET | `/api/health` | Health response |
 | GET | `/api/pr/open` | Create pool, initial run and storage container; query: PR, commit, author, `dateTime` |
 | POST | `/api/pr/start` | Start the initial job or a new attempt |
+| POST | `/api/pr/upload-sas` | Get a short-lived upload URL for the current run |
 | POST | `/api/pr/jobcomplete` | Record completion of a task path |
 | GET | `/api/pr/get` | Get the current job; query: `pullRequest`, `commit` |
 | GET | `/api/pr/list` | List current jobs |
@@ -56,8 +57,7 @@ UTC `dateTime` in `yyyy-MM-ddTHH:mm:ss` format, without fractional seconds or a
 time-zone suffix. It determines the initial Azure job name and storage container;
 use the same timestamp in the first start request. Each start request requires a
 non-empty list of distinct paths, and each rerun must use a distinct timestamp.
-The API identity must be able to create containers in the configured storage
-account.
+The configured storage account key must be enabled for shared-key access.
 
 ```http
 GET /api/pr/open?pullRequest=123&commit=a1b2c3d&author=octocat&dateTime=2026-10-15T04%3A03%3A22
@@ -76,6 +76,47 @@ Content-Type: application/json
   "paths": ["Tests/Wheat.apsimx", "Tests/Barley.apsimx"],
   "dateTime": "2026-10-15T04:03:22"
 }
+```
+
+### Direct uploads from GitHub Actions
+
+Set `UploadSas:ApiKey` on the API using the `UploadSas__ApiKey` environment
+variable, and store the same value as a GitHub Actions secret named
+`UPLOAD_SAS_API_KEY`. Use a random value of at least 32 characters. This is a
+separate API secret, not the Azure storage key. After starting the run, request
+an upload URL:
+
+```http
+POST /api/pr/upload-sas
+X-Upload-Sas-Key: <UPLOAD_SAS_API_KEY>
+Content-Type: application/json
+
+{
+  "pullRequest": "123",
+  "commit": "a1b2c3d",
+  "containerName": "2026-10-15-04-03-22-acceptance-tests-pr-123-storage"
+}
+```
+
+The response contains `uploadUri` and `expiresOn`. The URI is a bearer
+credential scoped to create and write blobs in that run's container; it expires
+30 minutes after issuance. Upload files directly to blob paths beneath that
+container, then report task completion. Keep the SAS URI out of logs. Request
+a new URI if the current run is still active and it expires before upload.
+
+For example, after receiving the response, a GitHub Actions Bash step can
+upload a small file directly with `curl`:
+
+```bash
+upload_uri="$(jq -r '.uploadUri' sas-response.json)"
+echo "::add-mask::$upload_uri"
+sas_base="${upload_uri%%\?*}"
+sas_query="${upload_uri#*\?}"
+echo "::add-mask::$sas_query"
+curl --fail --silent --show-error --request PUT \
+  --header "x-ms-blob-type: BlockBlob" \
+  --upload-file ./report.pdf \
+  "${sas_base}/documents/report.pdf?${sas_query}"
 ```
 
 Once a task's outputs have been uploaded, report its completion:

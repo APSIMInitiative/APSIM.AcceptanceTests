@@ -61,7 +61,9 @@ public sealed class RunWorkflowTests
             Assert.Equal(DateTime.ParseExact(
                 dateTime, "yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal), opened.StartTime);
-            var response = System.Text.Json.JsonSerializer.SerializeToElement(((IValueHttpResult)result).Value);
+            var response = System.Text.Json.JsonSerializer.SerializeToElement(
+                ((IValueHttpResult)result).Value,
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
             Assert.Equal(expectedContainerName, response.GetProperty("containerName").GetString());
 
             IResult mismatchedStart = await PullRequestEndpoints.Start(
@@ -161,6 +163,8 @@ public sealed class RunWorkflowTests
     {
         public List<string> CreatedContainerNames { get; } = [];
         public bool Fail { get; init; }
+        public string? GeneratedContainerName { get; private set; }
+        public Uri? UploadUri { get; private set; }
 
         public Azure.Storage.Blobs.BlobContainerClient GetContainer(string containerName) =>
             throw new NotImplementedException();
@@ -171,6 +175,13 @@ public sealed class RunWorkflowTests
             if (Fail)
                 throw new InvalidOperationException("Container creation failed.");
             return Task.CompletedTask;
+        }
+
+        public Uri GenerateUploadSasUri(string containerName, DateTimeOffset expiresOn)
+        {
+            GeneratedContainerName = containerName;
+            UploadUri = new Uri($"https://storage.example/{containerName}?sig=test");
+            return UploadUri;
         }
     }
 
@@ -354,6 +365,79 @@ public sealed class RunWorkflowTests
         Assert.Equal(409, ((IStatusCodeHttpResult)result).StatusCode);
         AcceptanceJobEntity run = await db.PullRequests.SingleAsync(row => row.Name != string.Empty);
         Assert.Equal(0, run.NumberOfTasksCompleted);
+    }
+
+    [Fact]
+    public async Task UploadSasRequiresApiKeyAndCurrentRunningRun()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.StartAsync("run-one", ["one"]);
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
+        var containers = new TestBlobContainerProvider();
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["UploadSas:ApiKey"] = "test-issuance-key-that-is-at-least-32-chars"
+            })
+            .Build();
+        var request = new PullRequestEndpoints.UploadSasJSON(
+            "123", "abc", fixture.GetContainerName("run-one"));
+
+        IResult unauthorized = await PullRequestEndpoints.GetUploadSas(
+            request, "wrong-key", db, configuration, containers, CancellationToken.None);
+        Assert.Equal(401, ((IStatusCodeHttpResult)unauthorized).StatusCode);
+        Assert.Null(containers.GeneratedContainerName);
+
+        IResult unknownRun = await PullRequestEndpoints.GetUploadSas(
+            request with { ContainerName = "unknown-storage" },
+            "test-issuance-key-that-is-at-least-32-chars",
+            db,
+            configuration,
+            containers,
+            CancellationToken.None);
+        Assert.Equal(404, ((IStatusCodeHttpResult)unknownRun).StatusCode);
+        Assert.Null(containers.GeneratedContainerName);
+
+        DateTimeOffset requestedAt = DateTimeOffset.UtcNow;
+        IResult result = await PullRequestEndpoints.GetUploadSas(
+            request,
+            "test-issuance-key-that-is-at-least-32-chars",
+            db,
+            configuration,
+            containers,
+            CancellationToken.None);
+
+        Assert.Equal(200, ((IStatusCodeHttpResult)result).StatusCode);
+        Assert.Equal(request.ContainerName, containers.GeneratedContainerName);
+        var response = System.Text.Json.JsonSerializer.SerializeToElement(
+            ((IValueHttpResult)result).Value,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        Assert.Equal(containers.UploadUri?.ToString(), response.GetProperty("uploadUri").GetString());
+        Assert.InRange(
+            response.GetProperty("expiresOn").GetDateTimeOffset(),
+            requestedAt.AddMinutes(29),
+            requestedAt.AddMinutes(30).AddSeconds(1));
+    }
+
+    [Fact]
+    public async Task UploadSasRejectsShortConfiguredApiKey()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.StartAsync("run-one", ["one"]);
+        using var scope = fixture.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AcceptanceTestsDbContext>();
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["UploadSas:ApiKey"] = "too-short" })
+            .Build();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => PullRequestEndpoints.GetUploadSas(
+            new("123", "abc", fixture.GetContainerName("run-one")),
+            "too-short",
+            db,
+            configuration,
+            new TestBlobContainerProvider(),
+            CancellationToken.None));
     }
 
     [Fact]

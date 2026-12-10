@@ -23,6 +23,7 @@ app.MapPost("/api/pr/verify", PullRequestEndpoints.Verify)
 
 app.MapGet("/api/pr/open", PullRequestEndpoints.Open)
     .AllowAnonymous()
+    .WithSummary("Open a pull request, create an Azure storage container and Azure batch pool.")
     .Produces(StatusCodes.Status200OK)
     .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status404NotFound)
@@ -34,6 +35,16 @@ app.MapPost("/api/pr/start", PullRequestEndpoints.Start)
     .Produces(StatusCodes.Status400BadRequest)
     .Produces(StatusCodes.Status409Conflict)
     .Produces(StatusCodes.Status404NotFound)
+    .ProducesProblem(StatusCodes.Status500InternalServerError);
+
+app.MapPost("/api/pr/upload-sas", PullRequestEndpoints.GetUploadSas)
+    .AllowAnonymous()
+    .WithSummary("Get a short-lived upload URL for a running pull request attempt")
+    .Produces<PullRequestEndpoints.UploadSasResponse>(StatusCodes.Status200OK)
+    .Produces(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status401Unauthorized)
+    .Produces(StatusCodes.Status404NotFound)
+    .Produces(StatusCodes.Status409Conflict)
     .ProducesProblem(StatusCodes.Status500InternalServerError);
 
 app.MapPost("/api/pr/jobcomplete", PullRequestEndpoints.JobComplete)

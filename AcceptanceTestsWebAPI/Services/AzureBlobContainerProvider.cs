@@ -1,5 +1,6 @@
 using Azure.Storage.Blobs;
 using Azure.Storage;
+using Azure.Storage.Sas;
 using Microsoft.Extensions.Options;
 
 namespace AcceptanceTestsWebAPI.Services;
@@ -23,5 +24,18 @@ public sealed class AzureBlobContainerProvider(IOptions<DatabaseFetchOptions> op
     public async Task CreateContainerIfNotExistsAsync(string containerName, CancellationToken cancellationToken)
     {
         await GetContainer(containerName).CreateIfNotExistsAsync(cancellationToken: cancellationToken);
+    }
+
+    public Uri GenerateUploadSasUri(string containerName, DateTimeOffset expiresOn)
+    {
+        BlobSasBuilder sasBuilder = new()
+        {
+            BlobContainerName = containerName,
+            Resource = "c",
+            ExpiresOn = expiresOn,
+            Protocol = SasProtocol.Https
+        };
+        sasBuilder.SetPermissions(BlobContainerSasPermissions.Create | BlobContainerSasPermissions.Write);
+        return GetContainer(containerName).GenerateSasUri(sasBuilder);
     }
 }

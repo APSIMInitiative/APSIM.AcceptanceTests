@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using AcceptanceTestsWebAPI.Data;
 using AcceptanceTestsWebAPI.Services;
 using Microsoft.AspNetCore.Mvc;
@@ -10,6 +12,8 @@ namespace AcceptanceTestsWebAPI.Requests;
 /// <summary>Handles pull request lifecycle, job completion and database-fetch status requests.</summary>
 public class PullRequestEndpoints
 {
+    private static readonly TimeSpan UploadSasLifetime = TimeSpan.FromMinutes(60);
+
     /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
     public sealed record VerifyJSON(int PullRequest, string Author, string Actor);
 
@@ -116,6 +120,63 @@ public class PullRequestEndpoints
         await db.SaveChangesAsync(cancellationToken);
 
         return Results.Ok(new { status = "ok", containerName });
+    }
+
+    /// <summary>Requests a short-lived, upload-only SAS URL for the current run's container.</summary>
+    public sealed record UploadSasJSON(string PullRequest, string Commit, string ContainerName);
+
+    /// <summary>Returns a short-lived container SAS URL for uploading run outputs.</summary>
+    public sealed record UploadSasResponse(Uri UploadUri, DateTimeOffset ExpiresOn);
+
+    /// <summary>Issues a container-scoped SAS URL to the authenticated workflow for a running attempt.</summary>
+    /// <param name="request">The pull request, commit and container identifying the run.</param>
+    /// <param name="apiKey">The upload-SAS issuance key sent in the request header.</param>
+    /// <param name="db">Database context used to verify the current run.</param>
+    /// <param name="configuration">Configuration containing the upload-SAS issuance key.</param>
+    /// <param name="containers">Creates the upload SAS URL.</param>
+    /// <param name="cancellationToken">Cancels the database query.</param>
+    public static async Task<IResult> GetUploadSas(
+        [FromBody] UploadSasJSON request,
+        [FromHeader(Name = "X-Upload-Sas-Key")] string? apiKey,
+        [FromServices] AcceptanceTestsDbContext db,
+        [FromServices] IConfiguration configuration,
+        [FromServices] IBlobContainerProvider containers,
+        CancellationToken cancellationToken)
+    {
+        string? configuredApiKey = configuration["UploadSas:ApiKey"];
+        if (string.IsNullOrWhiteSpace(configuredApiKey))
+            throw new InvalidOperationException("UploadSas:ApiKey is not configured.");
+        if (configuredApiKey.Length < 32)
+            throw new InvalidOperationException("UploadSas:ApiKey must be at least 32 characters long.");
+
+        if (string.IsNullOrEmpty(apiKey) ||
+            !CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(apiKey), Encoding.UTF8.GetBytes(configuredApiKey)))
+            return Results.Unauthorized();
+
+        if (string.IsNullOrWhiteSpace(request.PullRequest) ||
+            string.IsNullOrWhiteSpace(request.Commit) ||
+            string.IsNullOrWhiteSpace(request.ContainerName) ||
+            !request.ContainerName.EndsWith("-storage", StringComparison.Ordinal))
+            return Results.BadRequest(new { status = "A valid pull request, commit and container name are required" });
+
+        string jobName = request.ContainerName[..^"-storage".Length];
+        if (string.IsNullOrEmpty(jobName))
+            return Results.BadRequest(new { status = "A valid pull request, commit and container name are required" });
+
+        AcceptanceJobEntity? run = await db.CurrentPullRequests.AsNoTracking().FirstOrDefaultAsync(
+            row => row.Name == jobName &&
+                row.PullRequestNumber == request.PullRequest &&
+                row.Commit == request.Commit,
+            cancellationToken);
+        if (run == null)
+            return Results.NotFound(new { status = "Current run not found" });
+        if (run.Status != PullRequestStatus.Running)
+            return Results.Conflict(new { status = "The run is not currently running" });
+
+        DateTimeOffset expiresOn = DateTimeOffset.UtcNow.Add(UploadSasLifetime);
+        Uri uploadUri = containers.GenerateUploadSasUri(request.ContainerName, expiresOn);
+        return Results.Ok(new UploadSasResponse(uploadUri, expiresOn));
     }
 
     /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
