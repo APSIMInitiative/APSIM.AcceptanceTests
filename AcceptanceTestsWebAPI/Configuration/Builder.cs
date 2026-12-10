@@ -84,11 +84,15 @@ public class Builder
             };
         });
 
-    builder.Services.AddAuthorization(options =>
-    {
-        options.AddPolicy("AdminOnly", policy =>
-            policy.RequireRole("admin", "developer"));
-    });
+        builder.Services.AddAuthorization(options =>
+        {
+            options.AddPolicy("AdminOnly", policy =>
+                policy.RequireRole("admin", "developer"));
+        });
+
+        builder.Services.Configure<SingleUseTokenOptions>(builder.Configuration.GetSection("SingleUseJwt"));
+        builder.Services.AddScoped<SingleUseTokenService, SingleUseTokenService>();
+        builder.Services.AddSingleton(TimeProvider.System);
 
         builder.Services.AddRateLimiter(options =>
         {

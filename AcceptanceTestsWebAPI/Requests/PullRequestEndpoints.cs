@@ -15,7 +15,8 @@ public class PullRequestEndpoints
     private static readonly TimeSpan UploadSasLifetime = TimeSpan.FromMinutes(60);
 
     /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
-    public sealed record VerifyJSON(int PullRequest, string Author, string Actor);
+    public sealed record VerifyRequest(int PullRequest, string Author, string Actor);
+    public sealed record VerifyResponse(string Status, string Token);
 
     /// <summary>Creates a pull request record for the specified commit.</summary>
     /// <param name="db">Database context used to create the record.</param>
@@ -24,7 +25,10 @@ public class PullRequestEndpoints
     /// <param name="author">Author's name, such as <c>octocat</c>.</param>
     /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
     /// <param name="poolCreator">Creates the Azure Batch pool.</param>
-    public async static Task<IResult> Verify(AcceptanceTestsDbContext db, [FromBody]VerifyJSON request, CancellationToken cancellationToken)
+    public async static Task<IResult> Verify(
+        [FromBody]VerifyRequest request,
+        [FromServices] SingleUseTokenService singleUseTokenService,
+        CancellationToken cancellationToken)
     {
         List<string> whitelist = ["par456", "ric394"]; //for testing
 
@@ -42,8 +46,10 @@ public class PullRequestEndpoints
             if (!whitelist.Contains(author))
                 return Results.Forbid();
 
+        SingleUseTokenService.IssueResult token = await singleUseTokenService.IssueAsync(SingleUseTokenService.Purposes.Open, cancellationToken);
+
         //if everyone is on the whitelist, happy times
-        return Results.Ok(new { status = "ok" });
+        return Results.Ok(new VerifyResponse("ok", token.Token));
     }
 
     /// <summary>Creates a pull request record for the specified commit.</summary>
@@ -61,12 +67,22 @@ public class PullRequestEndpoints
         string commit,
         string author,
         string dateTime,
+        [FromHeader(Name = "Authorization")] string? authorizationHeader,
         [FromServices] AcceptanceTestsDbContext db,
         [FromServices] IConfiguration configuration,
         [FromServices] IAzurePoolCreator poolCreator,
         [FromServices] IBlobContainerProvider containers,
+        [FromServices] SingleUseTokenService singleUseTokenService,
         CancellationToken cancellationToken)
     {
+        IResult? tokenError = await ValidateSingleUseTokenAsync(
+            singleUseTokenService,
+            authorizationHeader,
+            SingleUseTokenService.Purposes.Open,
+            cancellationToken);
+        if (tokenError != null)
+            return tokenError;
+
         if (string.IsNullOrEmpty(pullRequest) ||
             pullRequest.Any(character => character < '0' || character > '9'))
         {
@@ -119,7 +135,9 @@ public class PullRequestEndpoints
         await db.PullRequests.AddAsync(pr, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
 
-        return Results.Ok(new { status = "ok", containerName });
+        SingleUseTokenService.IssueResult startToken = await singleUseTokenService.IssueAsync(SingleUseTokenService.Purposes.Start, cancellationToken);
+
+        return Results.Ok(new OpenResponse("ok", containerName, startToken.Token, startToken.ExpiresOn));
     }
 
     /// <summary>Requests a short-lived, upload-only SAS URL for the current run's container.</summary>
@@ -188,9 +206,19 @@ public class PullRequestEndpoints
     /// <param name="cancellationToken">Cancels the request.</param>
     public async static Task<IResult> Start(
         [FromBody]StartJSON request,
+        [FromHeader(Name = "Authorization")] string? authorizationHeader,
         [FromServices] AcceptanceTestsDbContext db,
+        [FromServices] SingleUseTokenService singleUseTokenService,
         CancellationToken cancellationToken)
     {
+        IResult? tokenError = await ValidateSingleUseTokenAsync(
+            singleUseTokenService,
+            authorizationHeader,
+            SingleUseTokenService.Purposes.Start,
+            cancellationToken);
+        if (tokenError != null)
+            return tokenError;
+
         if (request.id == Guid.Empty)
             return Results.BadRequest(new { status = "Json fragment missing valid run id" });
 
@@ -481,6 +509,28 @@ public class PullRequestEndpoints
         return await db.CurrentPullRequests.AsNoTracking().FirstOrDefaultAsync(row =>
             row.PullRequestNumber == pullRequest &&
             row.Commit == commit, cancellationToken);
+    }
+
+    private static async Task<IResult?> ValidateSingleUseTokenAsync(
+        SingleUseTokenService singleUseTokenService,
+        string? authorizationHeader,
+        string expectedPurpose,
+        CancellationToken cancellationToken)
+    {
+        SingleUseTokenService.ValidationResult result = await singleUseTokenService.ConsumeIfSingleUseTokenAsync(
+            authorizationHeader,
+            expectedPurpose,
+            cancellationToken);
+
+        return result switch
+        {
+            SingleUseTokenService.ValidationResult.NotSingleUseToken => null,
+            SingleUseTokenService.ValidationResult.Consumed => null,
+            SingleUseTokenService.ValidationResult.AlreadyUsedOrExpired => Results.Conflict(
+                new { status = "One-time token has already been used or expired" }),
+            SingleUseTokenService.ValidationResult.WrongPurpose => Results.Unauthorized(),
+            _ => Results.Unauthorized()
+        };
     }
 
 }
