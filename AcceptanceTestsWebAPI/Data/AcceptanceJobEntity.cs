@@ -33,10 +33,13 @@ public class AcceptanceJobEntity
     public int NumberOfTasksCompleted { get; set; } = 0;
 
     /// <summary>Time this run started, or the record was opened before its first run.</summary>
-    public DateTime StartTime { get; set; } = DateTime.UtcNow;
+    public DateTime OpenTime { get; set; } = DateTime.UtcNow;
+
+    /// <summary>Time this run started, or the record was opened before its first run.</summary>
+    public DateTime StartTime { get; set; } = DateTime.UnixEpoch;
 
     /// <summary>Time this run closed or timed out; initially set to its start time.</summary>
-    public DateTime EndTime { get; set; } = DateTime.UtcNow;
+    public DateTime EndTime { get; set; } = DateTime.UnixEpoch;
 
     /// <summary>Execution status of this attempt.</summary>
     public PullRequestStatus Status { get; set; } = PullRequestStatus.Created;

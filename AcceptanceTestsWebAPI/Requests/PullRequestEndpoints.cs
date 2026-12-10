@@ -180,104 +180,50 @@ public class PullRequestEndpoints
     }
 
     /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
-    public sealed record StartJSON(string PullRequest, string Commit, string[] Paths, string Datetime);
+    public sealed record StartJSON(Guid id, string[] Paths);
 
     /// <summary>Starts an acceptance job for a pull request and records its task paths.</summary>
-    /// <param name="db">Database context used to update the record.</param>
     /// <param name="request">Request containing the pull request, commit, distinct job paths and UTC start timestamp.</param>
+    /// <param name="db">Database context used to update the record.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <example>
-    /// <code>
-    /// {
-    ///   "pullRequest": "123",
-    ///   "commit": "a1b2c3d",
-    ///   "paths": ["Tests/Wheat.apsimx"],
-    ///   "dateTime": "2026-10-15T04:03:22"
-    /// }
-    /// </code>
-    /// </example>
-    public async static Task<IResult> Start(AcceptanceTestsDbContext db, [FromBody]StartJSON request, CancellationToken cancellationToken)
+    public async static Task<IResult> Start(
+        [FromBody]StartJSON request,
+        [FromServices] AcceptanceTestsDbContext db,
+        CancellationToken cancellationToken)
     {
-        List<string> errors = Utilities.PullRequestUtility.ValidateStartRequest(request, out DateTime parsedDateTime);
-        if (errors.Count > 0)
-            return Results.BadRequest(new { status = errors });
+        if (request.id == Guid.Empty)
+            return Results.BadRequest(new { status = "Json fragment missing valid run id" });
 
-        string pullRequestNumber = request.PullRequest;
-        string commit = request.Commit;
-        string jobName = Utilities.PullRequestUtility.CreateName(pullRequestNumber, parsedDateTime);
+        if (request.Paths == null || request.Paths.Length == 0)
+            return Results.BadRequest(new { status = "Json fragment missing list of job paths" });
 
-        AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(
-            db, pullRequestNumber, commit, cancellationToken);
+        if (request.Paths.Any(string.IsNullOrWhiteSpace))
+            return Results.BadRequest(new { status = "Json fragment contains an invalid job path" });
+
+        AcceptanceJobEntity? pr = await db.CurrentPullRequests.FirstOrDefaultAsync(
+            row => row.Id == request.id,
+            cancellationToken);
+
         if (pr == null)
-            return Results.BadRequest(new { status = $"Pull Request with number {pullRequestNumber} and commit hash {commit} was not found in the database" });
+            return Results.NotFound(new { status = $"Run with id {request.id} was not found" });
 
         if (pr.Status == PullRequestStatus.Running)
-            return Results.BadRequest(new { status = $"Pull Request with number {pullRequestNumber} and commit hash {commit} is already running" });
+            return Results.Conflict(new { status = $"Pull Request with id {request.id} is already running" });
 
-        if (await db.PullRequests.AnyAsync(run => run.Name == jobName && run.Id != pr.Id, cancellationToken))
-            return Results.Conflict(new
-            {
-                status = "The job name has already been used"
-            });
-
-        if (pr.Status == PullRequestStatus.Created && !string.IsNullOrEmpty(pr.Name) && pr.Name != jobName)
-            return Results.Conflict(new { status = "The start timestamp does not match the registered run" });
-
-        DateTime startTime = DateTime.Now;
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        bool isInitialRun = string.IsNullOrEmpty(pr.ContainerName) ||
-            (pr.Status == PullRequestStatus.Created && pr.Name == jobName);
-        Guid runId = isInitialRun ? pr.Id : Guid.NewGuid();
-        var current = db.CurrentPullRequests.Where(row => row.Id == pr.Id &&
-            row.Status != PullRequestStatus.Running);
-        int updated;
+        //Everything looks good, try updating the database now
+        pr.NumberOfTasks = request.Paths.Length;
+        pr.NumberOfTasksCompleted = 0;
+        pr.StartTime = DateTime.UtcNow;
+        pr.Status = PullRequestStatus.Running;
         try
         {
-            if (isInitialRun)
-            {
-                updated = await current.ExecuteUpdateAsync(setters => setters
-                    .SetProperty(row => row.NumberOfTasks, request.Paths.Length)
-                    .SetProperty(row => row.NumberOfTasksCompleted, 0)
-                    .SetProperty(row => row.Name, jobName)
-                    .SetProperty(row => row.StartTime, startTime)
-                    .SetProperty(row => row.EndTime, startTime)
-                    .SetProperty(row => row.Status, PullRequestStatus.Running), cancellationToken);
-            }
-            else
-            {
-                updated = await current.ExecuteUpdateAsync(
-                    setters => setters.SetProperty(row => row.EndTime, row => row.EndTime),
-                    cancellationToken);
-                if (updated == 1)
-                {
-                    db.PullRequests.Add(new AcceptanceJobEntity
-                    {
-                        Id = runId, Name = jobName, PullRequestNumber = pr.PullRequestNumber,
-                        Commit = pr.Commit, Author = pr.Author,
-                        NumberOfTasks = request.Paths.Length, NumberOfTasksCompleted = 0,
-                        StartTime = startTime, EndTime = startTime, Status = PullRequestStatus.Running
-                    });
-                }
-            }
-            if (updated == 0)
-                return Results.Conflict(new { status = "The pull request is already running" });
-
-            db.Tasks.AddRange(request.Paths.Select(path => new AcceptanceTaskEntity { RunId = runId, Path = path }));
             await db.SaveChangesAsync(cancellationToken);
+            return Results.Ok(new { status = "ok" });
         }
-        catch (SqliteException exception) when (IsJobNameUniqueConstraintViolation(exception))
+        catch (DbUpdateException)
         {
-            return Results.Conflict(new { status = "The job name has already been used" });
+            return Results.Problem("Failed to start run due to a database update error.");
         }
-        catch (DbUpdateException exception) when (
-            exception.InnerException is SqliteException sqliteException &&
-            IsJobNameUniqueConstraintViolation(sqliteException))
-        {
-            return Results.Conflict(new { status = "The job name has already been used" });
-        }
-        await transaction.CommitAsync(cancellationToken);
-
-        return Results.Ok(new { status = "ok" });
     }
 
     /// <summary>Reports a completed task after its output has been uploaded to Azure storage.</summary>
@@ -498,6 +444,19 @@ public class PullRequestEndpoints
     {
         return exception.SqliteExtendedErrorCode == 2067 &&
             exception.Message.Contains("PullRequests.Name", StringComparison.Ordinal);
+    }
+
+    /// <summary>Finds the current job by pull request number and commit hash.</summary>
+    /// <param name="db">Database context used to query the record.</param>
+    /// <param name="pullRequest">Pull request number to find, such as <c>123</c>.</param>
+    /// <param name="commit">Commit hash identifying the revision.</param>
+    /// <param name="cancellationToken">Cancels the query.</param>
+    private async static Task<AcceptanceJobEntity?> GetPullRequestWithoutTracking (
+        AcceptanceTestsDbContext db, 
+        Guid id, 
+        CancellationToken cancellationToken = default)
+    {
+        return await db.CurrentPullRequests.AsNoTracking().FirstAsync(row => row.Id == id, cancellationToken);
     }
 
     /// <summary>Finds the current job by pull request number and commit hash.</summary>
