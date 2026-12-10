@@ -218,12 +218,23 @@ public class PullRequestEndpoints
         try
         {
             await db.SaveChangesAsync(cancellationToken);
-            return Results.Ok(new { status = "ok" });
         }
         catch (DbUpdateException)
         {
             return Results.Problem("Failed to start run due to a database update error.");
         }
+
+        //Database is updated, start off jobs to azure
+        try
+        {
+            Utilities.Azure.CreateJobs(request.Paths, pr.Name, pr.PullRequestNumber);
+        }
+        catch (DbUpdateException)
+        {
+            return Results.Problem("Failed to start run due to a database update error.");
+        }
+        
+        return Results.Ok(new { status = "ok" });
     }
 
     /// <summary>Reports a completed task after its output has been uploaded to Azure storage.</summary>
