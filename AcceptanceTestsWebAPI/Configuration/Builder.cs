@@ -59,6 +59,7 @@ public class Builder
         builder.Services.AddProblemDetails();
         builder.Services.AddEndpointsApiExplorer();
         builder.Services.AddHostedService<DatabaseManager>();
+        builder.Services.AddSingleton<IAzurePoolCreator, AzurePoolCreator>();
         builder.Services.Configure<DatabaseFetchOptions>(builder.Configuration.GetSection("DatabaseFetch"));
         builder.Services.AddSingleton<IBlobContainerProvider, AzureBlobContainerProvider>();
         builder.Services.AddSingleton<IDatabaseBlobFetcher, DatabaseBlobFetcher>();

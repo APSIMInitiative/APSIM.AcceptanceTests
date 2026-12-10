@@ -1,9 +1,11 @@
 using System.Text.RegularExpressions;
 using AcceptanceTestsWebAPI.Data;
+using AcceptanceTestsWebAPI.Services;
 using AcceptanceTestsWebAPI.Utilities;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata.Internal;
 using Shared.Enums;
 
 namespace AcceptanceTestsWebAPI.Requests;
@@ -16,13 +18,31 @@ public class PullRequestEndpoints
     /// <param name="pullRequest">Pull request number, such as <c>123</c>.</param>
     /// <param name="commit">Commit hash identifying the revision, such as <c>a1b2c3d</c>.</param>
     /// <param name="author">Author's name, such as <c>octocat</c>.</param>
-    /// <example>
-    /// <code>Open(db, "123", "a1b2c3d", "octocat")</code>
-    /// </example>
-    public async static Task<IResult> Open(AcceptanceTestsDbContext db, string pullRequest, string commit, string author)
+    /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
+    /// <param name="poolCreator">Creates the Azure Batch pool.</param>
+    public async static Task<IResult> Open(
+        string pullRequest,
+        string commit,
+        string author,
+        [FromServices] AcceptanceTestsDbContext db,
+        [FromServices] IConfiguration configuration,
+        [FromServices] IAzurePoolCreator poolCreator)
     {
+        string poolName = PullRequestUtility.CreateName(pullRequest, DateTime.UtcNow);
+        if (string.IsNullOrEmpty(pullRequest) ||
+            pullRequest.Any(character => character < '0' || character > '9') || poolName.Length > 64)
+        {
+            return Results.BadRequest(new { status = "Invalid pull request number for an Azure Batch pool" });
+        }
+
         if (await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit) != null)
             return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} already exists" });
+
+        string? primaryAccessKey = configuration["AzureBatch:PrimaryAccessKey"];
+        if (string.IsNullOrWhiteSpace(primaryAccessKey))
+            throw new InvalidOperationException("AzureBatch:PrimaryAccessKey is not configured.");
+
+        poolCreator.CreatePool(primaryAccessKey, poolName);
 
         DateTime now = DateTime.Now;
         AcceptanceJobEntity pr = new()

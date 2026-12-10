@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shared.Enums;
@@ -18,6 +19,111 @@ namespace Tests.AcceptanceTestsWebAPI;
 /// <summary>Exercises run completion, idempotency, fetch queuing and worker recovery.</summary>
 public sealed class RunWorkflowTests
 {
+    [Fact]
+    public async Task OpenUsesEnvironmentConfigurationAndCreatesPoolBeforeSaving()
+    {
+        string prefix = $"POOL_TEST_{Guid.NewGuid():N}__";
+        string environmentKey = $"{prefix}AzureBatch__PrimaryAccessKey";
+        Environment.SetEnvironmentVariable(environmentKey, "environment-key");
+        try
+        {
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["AzureBatch:PrimaryAccessKey"] = "settings-key"
+                })
+                .AddEnvironmentVariables(prefix)
+                .Build();
+            await using var connection = new SqliteConnection("Data Source=:memory:");
+            await connection.OpenAsync();
+            var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>().UseSqlite(connection).Options;
+            await using var db = new AcceptanceTestsDbContext(options);
+            await db.Database.EnsureCreatedAsync();
+            var creator = new TestPoolCreator();
+            DateTime before = DateTime.UtcNow.AddSeconds(-1);
+
+            IResult result = await PullRequestEndpoints.Open("123", "abc", "author", db, configuration, creator);
+
+            Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
+            Assert.Equal(200, ((IStatusCodeHttpResult)result).StatusCode);
+            Assert.Equal("environment-key", creator.AccessKey);
+            Assert.NotNull(creator.PoolName);
+            Assert.EndsWith("-acceptance-tests-pr-123", creator.PoolName);
+            Assert.True(DateTime.TryParseExact(
+                creator.PoolName[..19], "yyyy-MM-dd-HH-mm-ss", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTime poolTime));
+            Assert.InRange(poolTime, before.AddSeconds(-1), DateTime.UtcNow);
+            Assert.Equal("123", (await db.PullRequests.SingleAsync()).PullRequestNumber);
+            IResult duplicate = await PullRequestEndpoints.Open("123", "abc", "author", db, configuration, creator);
+            Assert.Equal(400, ((IStatusCodeHttpResult)duplicate).StatusCode);
+            Assert.Equal(1, creator.CallCount);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(environmentKey, null);
+        }
+    }
+
+    [Fact]
+    public async Task OpenDoesNotSaveRecordWhenPoolCreationFailsOrKeyIsMissing()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>().UseSqlite(connection).Options;
+        await using var db = new AcceptanceTestsDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var creator = new TestPoolCreator { Fail = true };
+        IConfiguration missingKey = new ConfigurationBuilder().Build();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => PullRequestEndpoints.Open("123", "abc", "author", db, missingKey, creator));
+        Assert.Null(creator.PoolName);
+        IConfiguration configured = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["AzureBatch:PrimaryAccessKey"] = "test-key" })
+            .Build();
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => PullRequestEndpoints.Open("123", "abc", "author", db, configured, creator));
+        Assert.Empty(await db.PullRequests.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("12/3")]
+    [InlineData("1234567890123456789012345")]
+    public async Task OpenRejectsInvalidPoolNames(string pullRequest)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<AcceptanceTestsDbContext>().UseSqlite(connection).Options;
+        await using var db = new AcceptanceTestsDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var creator = new TestPoolCreator();
+
+        IResult result = await PullRequestEndpoints.Open(
+            pullRequest, "abc", "author", db, new ConfigurationBuilder().Build(), creator);
+
+        Assert.Equal(400, ((IStatusCodeHttpResult)result).StatusCode);
+        Assert.Null(creator.PoolName);
+        Assert.Empty(await db.PullRequests.ToListAsync());
+    }
+
+    private sealed class TestPoolCreator : IAzurePoolCreator
+    {
+        public string? AccessKey { get; private set; }
+        public string? PoolName { get; private set; }
+        public int CallCount { get; private set; }
+        public bool Fail { get; init; }
+
+        public void CreatePool(string primaryAccessKey, string poolName)
+        {
+            CallCount++;
+            AccessKey = primaryAccessKey;
+            PoolName = poolName;
+            if (Fail)
+                throw new InvalidOperationException("Pool creation failed.");
+        }
+    }
+
     [Theory]
     [InlineData(3, 5, 0, "2026-03-05-00-07-09-acceptance-tests-pr-123")]
     [InlineData(11, 24, 12, "2026-11-24-12-07-09-acceptance-tests-pr-123")]

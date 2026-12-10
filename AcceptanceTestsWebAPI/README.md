@@ -22,7 +22,16 @@ enabled.** The destructive test endpoints use a hard-coded placeholder token,
 not real authentication, and use GET requests. Do not expose this API to
 untrusted networks without appropriate access controls.
 
-The global rate limiter allows 300 requests per minute per client IP.
+The global rate limiter allows 300 requests per minute per client IP. Opening a
+pull request creates an Azure Batch pool and may incur costs.
+
+## Azure Batch configuration
+
+Set `AzureBatch__PrimaryAccessKey` in the environment or `.env` file. It
+overrides `AzureBatch:PrimaryAccessKey` in `appsettings.json`; do not store the
+key in a committed settings file. Pool names use the UTC timestamp and pull
+request number, for example `2026-10-15-04-03-22-acceptance-tests-pr-123`.
+Pool creation must succeed before the initial job record is saved.
 
 ## API endpoints
 
@@ -30,7 +39,7 @@ The global rate limiter allows 300 requests per minute per client IP.
 | --- | --- | --- |
 | GET | `/api` | API status |
 | GET | `/api/health` | Health response |
-| GET | `/api/pr/open` | Create the initial job record; query: `pullRequest`, `commit`, `author` |
+| GET | `/api/pr/open` | Create the Azure pool and initial job record; query: `pullRequest`, `commit`, `author` |
 | POST | `/api/pr/start` | Start the initial job or a new attempt |
 | POST | `/api/pr/jobcomplete` | Record completion of a task path |
 | GET | `/api/pr/get` | Get the current job; query: `pullRequest`, `commit` |
