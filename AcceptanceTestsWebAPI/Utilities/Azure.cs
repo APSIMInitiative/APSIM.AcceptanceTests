@@ -22,6 +22,9 @@ public class Azure
     private static readonly string AZURE_ACCOUNT_URL = "https://apsimbuildsysbatch.australiaeast.batch.azure.com";
     private static readonly string AZURE_ACCOUNT_NAME = "apsimbuildsysbatch";
     private static readonly string AZURE_STORAGE_ACCOUNT_NAME = "apsimbuildsysstorage";
+    private static readonly int NODES_PER_JOB = 30;
+    private static readonly string VIRTUAL_MACHINE = "Standard_D4d_v5";
+
     private static readonly string autoScaleScript =
         "TimeIntervalMinute = 5;\n" +
         "MaxNumberNodes = 30;\n" +
@@ -51,52 +54,47 @@ public class Azure
     /// <param name="nodeNumber">The number of nodes to allocate in the pool. If not provided, it will be calculated based on the number of tasks and CPUs per node.</param>
     /// <param name="isAutoscaling">Should the pool be autoscaled?</param>
     /// <param name="vmsize">The name of a Azure VM e.g. Standard_D4d_v5. More information can be found here: https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/overview?tabs=breakdownseries%2Cgeneralsizelist%2Ccomputesizelist%2Cmemorysizelist%2Cstoragesizelist%2Cgpusizelist%2Cfpgasizelist%2Chpcsizelist </param>
-    public static void CreatePool(string primaryAccessKey, string poolName, string nodeNumber = "30", bool isAutoscaling = true, string vmsize = "Standard_D4d_v5")
+    public static void CreatePool(string name, bool isAutoscaling = true)
     {
-        try
-        {
+        string batchKey = Environment.GetEnvironmentVariable("AZURE_BATCH_KEY");
+        string poolName =  $"{name}-pool";
 
-            BatchSharedKeyCredentials batchCredentials = new(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, primaryAccessKey);
-            using BatchClient batchClient = BatchClient.Open(batchCredentials);
-            CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
-            if (pool == null)
+        BatchSharedKeyCredentials batchCredentials = new(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, batchKey);
+        using BatchClient batchClient = BatchClient.Open(batchCredentials);
+        CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
+        if (pool == null)
+        {
+            var imageReference = new ImageReference(
+                publisher: "Canonical",
+                offer: "ubuntu-24_04-lts",
+                sku: "server-gen1",
+                version: "latest");
+
+            var vmConfiguration = new VirtualMachineConfiguration(
+                imageReference: imageReference,
+                nodeAgentSkuId: "batch.node.ubuntu 24.04");
+
+            pool = batchClient.PoolOperations.CreatePool(
+                poolId: poolName,
+                virtualMachineSize: VIRTUAL_MACHINE,
+                virtualMachineConfiguration: vmConfiguration);
+            pool.TaskSlotsPerNode = 2;
+            string poolPassword = GenerateRandomPassword();
+            pool.UserAccounts = new List<UserAccount>
             {
-                var imageReference = new ImageReference(
-                    publisher: "Canonical",
-                    offer: "ubuntu-24_04-lts",
-                    sku: "server-gen1",
-                    version: "latest");
+                new("admin", poolPassword, ElevationLevel.Admin),
+            };
 
-                var vmConfiguration = new VirtualMachineConfiguration(
-                    imageReference: imageReference,
-                    nodeAgentSkuId: "batch.node.ubuntu 24.04");
-
-                pool = batchClient.PoolOperations.CreatePool(
-                    poolId: poolName,
-                    virtualMachineSize: vmsize,
-                    virtualMachineConfiguration: vmConfiguration);
-                pool.TaskSlotsPerNode = 2;
-                string poolPassword = GenerateRandomPassword();
-                pool.UserAccounts = new List<UserAccount>
-                {
-                    new("admin", poolPassword, ElevationLevel.Admin),
-                };
-
-                if (isAutoscaling == false)
-                {
-                    pool.TargetDedicatedComputeNodes = int.Parse(nodeNumber);
-                    pool.Commit();
-                }
-                else
-                {
-                    pool.Commit();
-                    batchClient.PoolOperations.EnableAutoScale(poolName, autoScaleScript, TimeSpan.FromMinutes(5));
-                }
+            if (isAutoscaling == false)
+            {
+                pool.TargetDedicatedComputeNodes = NODES_PER_JOB;
+                pool.Commit();
             }
-        }
-        catch (Exception ex)
-        {
-            throw new Exception($"Error creating pool {poolName}: {ex}");
+            else
+            {
+                pool.Commit();
+                batchClient.PoolOperations.EnableAutoScale(poolName, autoScaleScript, TimeSpan.FromMinutes(5));
+            }
         }
     }
 
@@ -110,43 +108,40 @@ public class Azure
     /// <param name="key">A key one or key two value from an Azure batch account</param>
     /// <param name="prNumber">The pull request number for this acceptance test run.</param>
     /// <param name="poolName">The Azure batch pool name</param>
-    public static void CreateJobs(string primaryAccessKey, string[] paths, Dictionary<string,string> envVars, string uniqueJobName, string key, string prNumber, string poolName)
+    public static void CreateJobs(string[] paths, string name, string prNumber)
     {
-        List<CloudTask> cloudTasks = [];
+        string batchKey = Environment.GetEnvironmentVariable("AZURE_BATCH_KEY");
+        string storageKey = Environment.GetEnvironmentVariable("AZURE_STORAGE_KEY1");
+
         string scriptName = "workflow.sh";
         string archiveName = "upload.tar.zst";
         string commandLine = "bash workflow.sh run_validation";
-        CloudJob? azureJob = null;
-        string isoDate = DateTime.UtcNow.ToString("yyyy-MM-dd-HH-mm-ss", CultureInfo.InvariantCulture);
-        string storageName = $"{uniqueJobName}-storage".ToLowerInvariant(); // used for naming the blob storage container for this run.
-        BatchSharedKeyCredentials batchCredentials = new(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, primaryAccessKey);
+        string storageName = $"{name}-storage";
+        string poolName =  $"{name}-pool";
+
+        BatchSharedKeyCredentials batchCredentials = new(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, batchKey);
 
         using BatchClient batchClient = BatchClient.Open(batchCredentials);
         CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
-        // check if we have a pool already created. 
+        // check if we have a pool already created.
         if (pool == null)
             throw new ArgumentException($"A pool with the ID {poolName} could not be found");
-
-        // Copy files to Azure storage so the tasks can access them.
-        string keyOne = key;
-        string storageConnectionString = 
-            $"DefaultEndpointsProtocol=https;AccountName={AZURE_STORAGE_ACCOUNT_NAME};AccountKey={keyOne};EndpointSuffix=core.windows.net";
 
         string? assemblyDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         if (string.IsNullOrEmpty(assemblyDirectory))
             throw new InvalidOperationException("Could not determine the workflow assembly directory.");
-
+        
+        string storageConnectionString = $"DefaultEndpointsProtocol=https;AccountName={AZURE_STORAGE_ACCOUNT_NAME};AccountKey={storageKey};EndpointSuffix=core.windows.net";
         BlobContainerClient container = CreateAzureContainer(storageConnectionString, storageName);
         Uri outputContainerUri = CreateDatabaseUploadUri(container, DateTimeOffset.UtcNow);
 
         // Get a time formatted like 2026.9.30-14:30
         string now = DateTime.UtcNow.ToString("yyyy.M.d-HH:mm", CultureInfo.InvariantCulture);
+
         //add passwords
-        envVars.Add("TIME", now );
+        Dictionary<string,string> envVars = new Dictionary<string, string>();
+        envVars.Add("TIME", now);
         envVars.Add("PR_NUMBER", prNumber);
-        envVars.Add("OUTPUT_FILES", "local.stdout.txt");
-        envVars.Add("AZURE_STORAGE_CONTAINER", storageName);
-        envVars.Add("AZURE_STORAGE_CONNECTION_STRING", storageConnectionString);
         envVars.Add("SOYBEAN_PASSWORD", Environment.GetEnvironmentVariable("SOYBEAN_PASSWORD"));
         envVars.Add("CORNSOY_PASSWORD", Environment.GetEnvironmentVariable("CORNSOY_PASSWORD"));
         envVars.Add("SWIM_PASSWORD", Environment.GetEnvironmentVariable("SWIM_PASSWORD"));
@@ -157,6 +152,7 @@ public class Azure
 
         // Create a cloud task for each aspimx file path.
         int pathIndex = 0;
+        List<CloudTask> cloudTasks = new List<CloudTask>();
         foreach (string apsimFilePath in paths)
         {
             List<ResourceFile> resourceFiles = [ResourceFile.FromAutoStorageContainer(storageName, blobPrefix: scriptName), 
@@ -185,26 +181,24 @@ public class Azure
 
         if (cloudTasks.Count != 0)
         {
-            if (azureJob == null)
+            // Create an Azure job.
+            CloudJob azureJob = batchClient.JobOperations.CreateJob();
+            azureJob.Id = name;
+            azureJob.PoolInformation = new PoolInformation { PoolId = poolName };
+            azureJob.Metadata = CreateValidationJobMetadata(container.Uri, prNumber, envVars["FULL_COMMIT_HASH"]);
+            azureJob.OnAllTasksComplete = OnAllTasksComplete.TerminateJob;
+            azureJob.UsesTaskDependencies = true;
+            azureJob.JobPreparationTask = new JobPreparationTask("bash workflow.sh initialise")
             {
-                // Create an Azure job.
-                azureJob = batchClient.JobOperations.CreateJob();
-                azureJob.Id = uniqueJobName;
-                azureJob.PoolInformation = new PoolInformation { PoolId = poolName };
-                azureJob.Metadata = CreateValidationJobMetadata(container.Uri, prNumber, envVars["FULL_COMMIT_HASH"]);
-                azureJob.OnAllTasksComplete = OnAllTasksComplete.TerminateJob;
-                azureJob.UsesTaskDependencies = true;
-                azureJob.JobPreparationTask = new JobPreparationTask("bash workflow.sh initialise")
-                {
-                    ResourceFiles = [ResourceFile.FromAutoStorageContainer(storageName, blobPrefix: scriptName)],
-                    UserIdentity = new UserIdentity("admin")
-                };
-                azureJob.Commit();
-            }
+                ResourceFiles = [ResourceFile.FromAutoStorageContainer(storageName, blobPrefix: scriptName)],
+                UserIdentity = new UserIdentity("admin")
+            };
+            azureJob.Commit();
+
             batchClient.JobOperations.AddTaskAsync(azureJob.Id, cloudTasks).Wait();
             Console.WriteLine($"Azure job {azureJob.Id} submitted; database output container: {container.Uri}");
             cloudTasks.Clear();
-        }    
+        }
     }
 
     /// <summary>Creates non-secret metadata identifying the validation outputs.</summary>
@@ -285,23 +279,6 @@ public class Azure
         containerClient.CreateIfNotExists();
         
         return containerClient;
-    }
-
-    /// <summary>
-    /// 
-    /// </summary>
-    /// <param name="container"></param>
-    /// <param name="filePath">Path to the script which needs to be copied to the azure storage container.</param>
-    /// <exception cref="Exception"></exception>
-    public static void CopyFilesToAzure(BlobContainerClient container, string filePath)
-    {
-        // Copy or append files to storage.
-        if (!File.Exists(filePath))
-            throw new Exception($"File {filePath} does not exist, but is listed as an input file");
-
-        using FileStream data = File.OpenRead(filePath);
-        BlobClient blobClient = container.GetBlobClient(Path.GetFileName(filePath));
-        blobClient.Upload(data, overwrite: true);
     }
 
     /// <summary>Resizes a pool by locating a pool with a specific name and applying an autoscal script.</summary>
