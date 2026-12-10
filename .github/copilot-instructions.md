@@ -43,6 +43,7 @@ target framework.
 - Do not add a formatter, analyzer, or new style configuration solely for a
   local change.
 - Lines must not exceed 120 characters.
+- If a line is going to be longer than 120 characters break it into multiple statements.
 
 ## Correctness and application behavior
 
