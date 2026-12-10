@@ -1,11 +1,8 @@
-using System.Text.RegularExpressions;
 using AcceptanceTestsWebAPI.Data;
 using AcceptanceTestsWebAPI.Services;
-using AcceptanceTestsWebAPI.Utilities;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Metadata.Internal;
 using Shared.Enums;
 
 namespace AcceptanceTestsWebAPI.Requests;
@@ -13,6 +10,38 @@ namespace AcceptanceTestsWebAPI.Requests;
 /// <summary>Handles pull request lifecycle, job completion and database-fetch status requests.</summary>
 public class PullRequestEndpoints
 {
+    /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
+    public sealed record VerifyJSON(int PullRequest, string Author, string Actor);
+
+    /// <summary>Creates a pull request record for the specified commit.</summary>
+    /// <param name="db">Database context used to create the record.</param>
+    /// <param name="pullRequest">Pull request number, such as <c>123</c>.</param>
+    /// <param name="commit">Commit hash identifying the revision, such as <c>a1b2c3d</c>.</param>
+    /// <param name="author">Author's name, such as <c>octocat</c>.</param>
+    /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
+    /// <param name="poolCreator">Creates the Azure Batch pool.</param>
+    public async static Task<IResult> Verify(AcceptanceTestsDbContext db, [FromBody]VerifyJSON request, CancellationToken cancellationToken)
+    {
+        List<string> whitelist = ["par456", "ric394"]; //for testing
+
+        //check if actor is allowed
+        if (!whitelist.Contains(request.Actor))
+            return Results.Forbid();
+
+        //check if PR author is allowed
+        if (!whitelist.Contains(request.Author))
+            return Results.Forbid();
+
+        //if both are allowed, login into github and get details of all authors on PR
+        IEnumerable<string> allAuthors = await Utilities.GitHub.GetPullRequestAuthorsAsync(request.PullRequest);
+        foreach(string author in allAuthors)
+            if (!whitelist.Contains(author))
+                return Results.Forbid();
+
+        //if everyone is on the whitelist, happy times
+        return Results.Ok(new { status = "ok" });
+    }
+
     /// <summary>Creates a pull request record for the specified commit.</summary>
     /// <param name="db">Database context used to create the record.</param>
     /// <param name="pullRequest">Pull request number, such as <c>123</c>.</param>
@@ -28,7 +57,7 @@ public class PullRequestEndpoints
         [FromServices] IConfiguration configuration,
         [FromServices] IAzurePoolCreator poolCreator)
     {
-        string poolName = PullRequestUtility.CreateName(pullRequest, DateTime.UtcNow);
+        string poolName = Utilities.PullRequestUtility.CreateName(pullRequest, DateTime.UtcNow);
         if (string.IsNullOrEmpty(pullRequest) ||
             pullRequest.Any(character => character < '0' || character > '9') || poolName.Length > 64)
         {
@@ -83,13 +112,13 @@ public class PullRequestEndpoints
     /// </example>
     public async static Task<IResult> Start(AcceptanceTestsDbContext db, [FromBody]StartJSON request, CancellationToken cancellationToken)
     {
-        List<string> errors = PullRequestUtility.ValidateStartRequest(request, out DateTime parsedDateTime);
+        List<string> errors = Utilities.PullRequestUtility.ValidateStartRequest(request, out DateTime parsedDateTime);
         if (errors.Count > 0)
             return Results.BadRequest(new { status = errors });
 
         string pullRequestNumber = request.PullRequest;
         string commit = request.Commit;
-        string jobName = PullRequestUtility.CreateName(pullRequestNumber, parsedDateTime);
+        string jobName = Utilities.PullRequestUtility.CreateName(pullRequestNumber, parsedDateTime);
 
         AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(
             db, pullRequestNumber, commit, cancellationToken);

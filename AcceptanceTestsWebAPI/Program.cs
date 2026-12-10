@@ -14,6 +14,13 @@ app.MapGet("/api/health", Generic.Health)
     .AllowAnonymous()
     .Produces(StatusCodes.Status200OK);
 
+app.MapPost("/api/pr/verify", PullRequestEndpoints.Verify)
+    .AllowAnonymous()
+    .Produces(StatusCodes.Status200OK)
+    .Produces(StatusCodes.Status400BadRequest)
+    .Produces(StatusCodes.Status403Forbidden)
+    .ProducesProblem(StatusCodes.Status500InternalServerError);
+
 app.MapGet("/api/pr/open", PullRequestEndpoints.Open)
     .AllowAnonymous()
     .Produces(StatusCodes.Status200OK)
