@@ -250,7 +250,7 @@ public class Azure
     /// </summary>
     /// <param name="storageConnectionString">An Azure storage connection string</param>
     /// <param name="storageName">The name of the Azure storage container for this run</param>
-    private static BlobContainerClient GetStorage(string name, bool createIfNotExists = true)
+    public static BlobContainerClient GetStorage(string name, bool createIfNotExists = true)
     {
         if (string.IsNullOrEmpty(_storageKey))
             throw new Exception("Azure Storage Key is not configured");

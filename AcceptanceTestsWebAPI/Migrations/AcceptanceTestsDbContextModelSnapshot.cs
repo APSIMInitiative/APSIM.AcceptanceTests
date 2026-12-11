@@ -68,9 +68,8 @@ namespace AcceptanceTestsWebAPI.Migrations
                     b.Property<DateTime>("OpenTime")
                         .HasColumnType("TEXT");
 
-                    b.Property<string>("PullRequestNumber")
-                        .IsRequired()
-                        .HasColumnType("TEXT");
+                    b.Property<int>("PullRequestNumber")
+                        .HasColumnType("INTEGER");
 
                     b.Property<DateTime>("StartTime")
                         .HasColumnType("TEXT");
@@ -103,6 +102,39 @@ namespace AcceptanceTestsWebAPI.Migrations
                     b.HasKey("RunId", "Path");
 
                     b.ToTable("Jobs", (string)null);
+                });
+
+            modelBuilder.Entity("AcceptanceTestsWebAPI.Data.BearerTokenEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Jti")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Purpose")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("UsedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Jti")
+                        .IsUnique();
+
+                    b.ToTable("BearerTokens", (string)null);
                 });
 
             modelBuilder.Entity("AcceptanceTestsWebAPI.Data.AcceptanceTaskEntity", b =>

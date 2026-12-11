@@ -11,8 +11,8 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace AcceptanceTestsWebAPI.Migrations
 {
     [DbContext(typeof(AcceptanceTestsDbContext))]
-    [Migration("20261113054423_InitialCreate")]
-    partial class InitialCreate
+    [Migration("20261211021239_initial")]
+    partial class initial
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -34,9 +34,6 @@ namespace AcceptanceTestsWebAPI.Migrations
                         .IsRequired()
                         .HasColumnType("TEXT");
 
-                    b.Property<string>("ContainerName")
-                        .HasColumnType("TEXT");
-
                     b.Property<int>("DownloadedFiles")
                         .HasColumnType("INTEGER");
 
@@ -50,9 +47,6 @@ namespace AcceptanceTestsWebAPI.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<int>("FetchStatus")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<bool>("IsCurrent")
                         .HasColumnType("INTEGER");
 
                     b.Property<DateTime?>("LeaseExpiresUtc")
@@ -74,9 +68,11 @@ namespace AcceptanceTestsWebAPI.Migrations
                     b.Property<int>("NumberOfTasksCompleted")
                         .HasColumnType("INTEGER");
 
-                    b.Property<string>("PullRequest")
-                        .IsRequired()
+                    b.Property<DateTime>("OpenTime")
                         .HasColumnType("TEXT");
+
+                    b.Property<int>("PullRequestNumber")
+                        .HasColumnType("INTEGER");
 
                     b.Property<DateTime>("StartTime")
                         .HasColumnType("TEXT");
@@ -88,14 +84,9 @@ namespace AcceptanceTestsWebAPI.Migrations
 
                     b.HasIndex("Name")
                         .IsUnique()
-                        .HasFilter("\"IsCurrent\" = 1");
+                        .HasFilter("\"Name\" <> ''");
 
-                    b.HasIndex("PullRequest", "Commit")
-                        .IsUnique()
-                        .HasFilter("\"IsCurrent\" = 1");
-
-                    b.HasIndex("PullRequest", "Commit", "ContainerName")
-                        .IsUnique();
+                    b.HasIndex("PullRequestNumber", "Commit", "StartTime");
 
                     b.ToTable("PullRequests");
                 });
@@ -114,6 +105,39 @@ namespace AcceptanceTestsWebAPI.Migrations
                     b.HasKey("RunId", "Path");
 
                     b.ToTable("Jobs", (string)null);
+                });
+
+            modelBuilder.Entity("AcceptanceTestsWebAPI.Data.BearerTokenEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("ExpiresAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Jti")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Purpose")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("UsedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Jti")
+                        .IsUnique();
+
+                    b.ToTable("BearerTokens", (string)null);
                 });
 
             modelBuilder.Entity("AcceptanceTestsWebAPI.Data.AcceptanceTaskEntity", b =>

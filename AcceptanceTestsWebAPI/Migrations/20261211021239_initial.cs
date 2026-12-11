@@ -6,27 +6,42 @@ using Microsoft.EntityFrameworkCore.Migrations;
 namespace AcceptanceTestsWebAPI.Migrations
 {
     /// <inheritdoc />
-    public partial class InitialCreate : Migration
+    public partial class initial : Migration
     {
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.CreateTable(
+                name: "BearerTokens",
+                columns: table => new
+                {
+                    Id = table.Column<Guid>(type: "TEXT", nullable: false),
+                    Jti = table.Column<string>(type: "TEXT", maxLength: 64, nullable: false),
+                    Purpose = table.Column<string>(type: "TEXT", maxLength: 32, nullable: false),
+                    CreatedAtUtc = table.Column<DateTime>(type: "TEXT", nullable: false),
+                    ExpiresAtUtc = table.Column<DateTime>(type: "TEXT", nullable: false),
+                    UsedAtUtc = table.Column<DateTime>(type: "TEXT", nullable: true)
+                },
+                constraints: table =>
+                {
+                    table.PrimaryKey("PK_BearerTokens", x => x.Id);
+                });
+
             migrationBuilder.CreateTable(
                 name: "PullRequests",
                 columns: table => new
                 {
                     Id = table.Column<Guid>(type: "TEXT", nullable: false),
                     Name = table.Column<string>(type: "TEXT", nullable: false),
-                    PullRequest = table.Column<string>(type: "TEXT", nullable: false),
+                    PullRequestNumber = table.Column<int>(type: "INTEGER", nullable: false),
                     Commit = table.Column<string>(type: "TEXT", nullable: false),
                     Author = table.Column<string>(type: "TEXT", nullable: false),
                     NumberOfTasks = table.Column<int>(type: "INTEGER", nullable: false),
                     NumberOfTasksCompleted = table.Column<int>(type: "INTEGER", nullable: false),
+                    OpenTime = table.Column<DateTime>(type: "TEXT", nullable: false),
                     StartTime = table.Column<DateTime>(type: "TEXT", nullable: false),
                     EndTime = table.Column<DateTime>(type: "TEXT", nullable: false),
                     Status = table.Column<int>(type: "INTEGER", nullable: false),
-                    IsCurrent = table.Column<bool>(type: "INTEGER", nullable: false),
-                    ContainerName = table.Column<string>(type: "TEXT", nullable: true),
                     FetchStatus = table.Column<int>(type: "INTEGER", nullable: false),
                     LeaseId = table.Column<Guid>(type: "TEXT", nullable: true),
                     LeaseExpiresUtc = table.Column<DateTime>(type: "TEXT", nullable: true),
@@ -60,29 +75,30 @@ namespace AcceptanceTestsWebAPI.Migrations
                 });
 
             migrationBuilder.CreateIndex(
+                name: "IX_BearerTokens_Jti",
+                table: "BearerTokens",
+                column: "Jti",
+                unique: true);
+
+            migrationBuilder.CreateIndex(
                 name: "IX_PullRequests_Name",
                 table: "PullRequests",
                 column: "Name",
                 unique: true,
-                filter: "\"IsCurrent\" = 1");
+                filter: "\"Name\" <> ''");
 
             migrationBuilder.CreateIndex(
-                name: "IX_PullRequests_PullRequest_Commit",
+                name: "IX_PullRequests_PullRequestNumber_Commit_StartTime",
                 table: "PullRequests",
-                columns: new[] { "PullRequest", "Commit" },
-                unique: true,
-                filter: "\"IsCurrent\" = 1");
-
-            migrationBuilder.CreateIndex(
-                name: "IX_PullRequests_PullRequest_Commit_ContainerName",
-                table: "PullRequests",
-                columns: new[] { "PullRequest", "Commit", "ContainerName" },
-                unique: true);
+                columns: new[] { "PullRequestNumber", "Commit", "StartTime" });
         }
 
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
+            migrationBuilder.DropTable(
+                name: "BearerTokens");
+
             migrationBuilder.DropTable(
                 name: "Jobs");
 

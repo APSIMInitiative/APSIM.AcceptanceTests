@@ -58,7 +58,7 @@ public class DatabaseManager : BackgroundService
 
     private async Task CloseCompletedRunAsync(AcceptanceTestsDbContext db, AcceptanceJobEntity pr, CancellationToken stoppingToken)
     {
-        if (string.IsNullOrEmpty(pr.ContainerName))
+        if (string.IsNullOrEmpty(pr.Name))
         {
             _logger.LogWarning("Cannot fetch databases for job {Id}: the storage container is missing.", pr.Id);
             return;
@@ -81,7 +81,7 @@ public class DatabaseManager : BackgroundService
     {
         var incomplete = db.CurrentPullRequests.Where(row => row.Id == pr.Id &&
             row.Status == PullRequestStatus.Running && row.NumberOfTasks != row.NumberOfTasksCompleted);
-        if (string.IsNullOrEmpty(pr.ContainerName))
+        if (string.IsNullOrEmpty(pr.Name))
         {
             await incomplete.ExecuteUpdateAsync(setters => setters
                 .SetProperty(row => row.Status, PullRequestStatus.Timeout)

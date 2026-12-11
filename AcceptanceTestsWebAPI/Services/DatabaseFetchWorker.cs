@@ -49,8 +49,6 @@ public sealed class DatabaseFetchWorker(
             .FirstOrDefaultAsync(stoppingToken);
         if (run == null)
             return;
-        if (string.IsNullOrEmpty(run.ContainerName))
-            throw new InvalidOperationException($"Database fetch for run {run.Id} has no container.");
 
         Guid leaseId = Guid.NewGuid();
         // Recheck eligibility in the update itself so only one worker can claim the run.
@@ -67,7 +65,7 @@ public sealed class DatabaseFetchWorker(
         Task renewal = RenewLeaseAsync(run.Id, leaseId, fetchCancellation);
         try
         {
-            int count = await fetcher.FetchAsync(run.Id, run.ContainerName, fetchCancellation.Token);
+            int count = await fetcher.FetchAsync(run.Id, run.Name, fetchCancellation.Token);
             fetchCancellation.Token.ThrowIfCancellationRequested();
             // Only the holder of a still-valid lease can publish a successful result.
             int completed = await db.PullRequests.Where(row => row.Id == run.Id && row.LeaseId == leaseId &&
