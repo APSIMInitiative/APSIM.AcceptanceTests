@@ -81,11 +81,9 @@ public sealed class DatabaseBlobFetcherTests
         }
     }
 
-    private static DatabaseBlobFetcher CreateFetcher(string directory, BlobContainerClient client) =>
-        new(Options.Create(new DatabaseFetchOptions { Directory = directory }), new TestEnvironment { ContentRootPath = directory },
-            new FakeProvider(client));
+    private static DatabaseBlobFetcher CreateFetcher(string directory, BlobContainerClient client) => new(Options.Create(new DatabaseFetchOptions { Directory = directory }), new TestEnvironment { ContentRootPath = directory }, new FakeProvider(client));
 
-    private sealed class FakeProvider(BlobContainerClient client) : IBlobContainerProvider
+    private sealed class FakeProvider(BlobContainerClient client)
     {
         public BlobContainerClient GetContainer(string containerName) => client;
 
