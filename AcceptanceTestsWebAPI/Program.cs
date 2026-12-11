@@ -67,7 +67,7 @@ app.MapPost("/api/pr/verify", PullRequestEndpoints.Verify)
     .Produces(StatusCodes.Status403Forbidden)
     .ProducesProblem(StatusCodes.Status500InternalServerError);
 
-app.MapGet("/api/pr/open", PullRequestEndpoints.Open)
+app.MapPost("/api/pr/open", PullRequestEndpoints.Open)
     .AllowAnonymous()
     .WithSummary("Open a pull request and return its run ID and initial upload SAS.")
     .Produces(StatusCodes.Status200OK)

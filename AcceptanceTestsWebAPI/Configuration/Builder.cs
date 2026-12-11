@@ -29,15 +29,22 @@ public class Builder
                 ["BearerJwt:Issuer"] = Environment.GetEnvironmentVariable("Ava_Jwt__Issuer"),
                 ["BearerJwt:Audience"] = Environment.GetEnvironmentVariable("Ava_Jwt__Audience"),
                 ["BearerJwt:SigningKey"] = Environment.GetEnvironmentVariable("Ava_Jwt__SigningKey"),
-                ["BearerJwt:TokenExpiryMinutes"] = Environment.GetEnvironmentVariable("Ava_Jwt__TokenExpiryMinutes")
+                ["BearerJwt:TokenExpiryMinutes"] = Environment.GetEnvironmentVariable("Ava_Jwt__TokenExpiryMinutes"),
+                ["AzureBatch:PrimaryAccessKey"] = Environment.GetEnvironmentVariable("AZURE_BATCH_KEY"),
+                ["DatabaseFetch:StorageAccountKey"] = Environment.GetEnvironmentVariable("AZURE_STORAGE_KEY1"),
+                ["ValidationPasswords:Soybean"] = Environment.GetEnvironmentVariable("SOYBEAN_PASSWORD"),
+                ["ValidationPasswords:Cornsoy"] = Environment.GetEnvironmentVariable("CORNSOY_PASSWORD"),
+                ["ValidationPasswords:Swim"] = Environment.GetEnvironmentVariable("SWIM_PASSWORD"),
+                ["ValidationPasswords:Maize"] = Environment.GetEnvironmentVariable("MAIZE_PASSWORD"),
+                ["ValidationPasswords:Rice"] = Environment.GetEnvironmentVariable("RICE_PASSWORD"),
+                ["ValidationPasswords:ThinzarRyegrass"] = Environment.GetEnvironmentVariable("THINZAR_RYEGRASS_PASSWORD"),
+                ["ValidationPasswords:UomWinterSpring"] = Environment.GetEnvironmentVariable("UOM_WINTER_SPRING_PASSWORD")
             });
 
         builder.Services.AddProblemDetails();
         builder.Services.AddEndpointsApiExplorer();
         builder.Services.AddHostedService<DatabaseManager>();
-        builder.Services.AddSingleton<IAzurePoolCreator, AzurePoolCreator>();
         builder.Services.Configure<DatabaseFetchOptions>(builder.Configuration.GetSection("DatabaseFetch"));
-        builder.Services.AddSingleton<IBlobContainerProvider, AzureBlobContainerProvider>();
         builder.Services.AddSingleton<IDatabaseBlobFetcher, DatabaseBlobFetcher>();
 
         builder.Services.AddSwaggerGen(options =>

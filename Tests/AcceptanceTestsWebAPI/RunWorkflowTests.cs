@@ -213,23 +213,6 @@ public sealed class RunWorkflowTests
         }
     }
 
-    private sealed class TestPoolCreator : IAzurePoolCreator
-    {
-        public string? AccessKey { get; private set; }
-        public string? PoolName { get; private set; }
-        public int CallCount { get; private set; }
-        public bool Fail { get; init; }
-
-        public void CreatePool(string primaryAccessKey, string poolName)
-        {
-            CallCount++;
-            AccessKey = primaryAccessKey;
-            PoolName = poolName;
-            if (Fail)
-                throw new InvalidOperationException("Pool creation failed.");
-        }
-    }
-
     [Theory]
     [InlineData(3, 5, 0, "2026-03-05-00-07-09-acceptance-tests-pr-123")]
     [InlineData(11, 24, 12, "2026-11-24-12-07-09-acceptance-tests-pr-123")]
@@ -237,7 +220,7 @@ public sealed class RunWorkflowTests
     {
         var dateTime = new DateTime(2026, month, day, hour, 7, 9);
 
-        Assert.Equal(expected, PullRequestUtility.CreateName("123", dateTime));
+        Assert.Equal(expected, global::AcceptanceTestsWebAPI.Utilities.PullRequest.CreateName("123", dateTime));
     }
 
     [Fact]
@@ -816,7 +799,7 @@ public sealed class RunWorkflowTests
             db.PullRequests.Add(new AcceptanceJobEntity
             {
                 Id = runId,
-                Name = PullRequestUtility.CreateName("123", openedAt),
+                Name = global::AcceptanceTestsWebAPI.Utilities.PullRequest.CreateName("123", openedAt),
                 PullRequestNumber = "123",
                 Commit = "abc",
                 Author = "test",
@@ -863,7 +846,7 @@ public sealed class RunWorkflowTests
                 db.PullRequests.Add(new AcceptanceJobEntity
                 {
                     Id = runId,
-                    Name = PullRequestUtility.CreateName("123", openedAt),
+                    Name = global::AcceptanceTestsWebAPI.Utilities.PullRequest.CreateName("123", openedAt),
                     PullRequestNumber = "123",
                     Commit = "abc",
                     Author = "test",
@@ -900,7 +883,7 @@ public sealed class RunWorkflowTests
             _ => DateTime.UtcNow.AddMinutes(1).AddSeconds(Interlocked.Increment(ref nextDateTime))
                 .ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture));
 
-        public string GetJobName(string key) => PullRequestUtility.CreateName(
+        public string GetJobName(string key) => global::AcceptanceTestsWebAPI.Utilities.PullRequest.CreateName(
             "123",
             ParseDateTime(GetDateTime(key)));
 

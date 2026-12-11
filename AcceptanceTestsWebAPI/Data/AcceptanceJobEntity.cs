@@ -16,7 +16,7 @@ public class AcceptanceJobEntity
 
     /// <summary>Pull request number.</summary>
     [Required]
-    public string PullRequestNumber { get; set; } = string.Empty;
+    public int PullRequestNumber { get; set; } = 0;
 
     /// <summary>Commit hash identifying the revision under test.</summary>
     [Required]
@@ -43,11 +43,6 @@ public class AcceptanceJobEntity
 
     /// <summary>Execution status of this attempt.</summary>
     public PullRequestStatus Status { get; set; } = PullRequestStatus.Created;
-
-    /// <summary>Azure container holding this attempt's outputs, once started.</summary>
-    [NotMapped]
-    [JsonIgnore]
-    public string ContainerName => string.IsNullOrEmpty(Name) ? string.Empty : $"{Name}-storage";
 
     /// <summary>Current state of the database download.</summary>
     [JsonIgnore]

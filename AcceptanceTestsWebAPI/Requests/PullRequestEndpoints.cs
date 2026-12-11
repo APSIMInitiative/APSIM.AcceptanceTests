@@ -13,14 +13,13 @@ namespace AcceptanceTestsWebAPI.Requests;
 /// <summary>Handles pull request lifecycle, job completion and database-fetch status requests.</summary>
 public class PullRequestEndpoints
 {
-    private static readonly TimeSpan UploadSasLifetime = TimeSpan.FromMinutes(60);
-
     public sealed record AuthResponse(string Status, string Token, DateTimeOffset ExpiresOn);
     public sealed record VerifyRequest(int PullRequest, string Author, string Actor);
     public sealed record VerifyResponse(string Status, string Token);
     public sealed record OpenRequest(int PullRequest, string Commit, string Author);
     public sealed record OpenResponse(string Status, string Token, Guid Id, Uri UploadSas);
     public sealed record StartRequest(Guid id, string[] Paths);
+    public sealed record JobCompleteRequest(int PullRequest, string Commit, string Path, double Time, string[] Data, string ContainerName);
 
     public static IResult Auth(
         [FromHeader(Name = "X-API-Key")] string? bootstrapKey,
@@ -79,15 +78,9 @@ public class PullRequestEndpoints
     /// <param name="containers">Creates the run's Azure Blob Storage container.</param>
     /// <param name="cancellationToken">Cancels asynchronous operations.</param>
     public async static Task<IResult> Open(
-        string pullRequest,
-        string commit,
-        string author,
-        string dateTime,
         [FromHeader(Name = "Authorization")] string? authorizationHeader,
+        [FromBody]OpenRequest request,
         [FromServices] AcceptanceTestsDbContext db,
-        [FromServices] IConfiguration configuration,
-        [FromServices] IAzurePoolCreator poolCreator,
-        [FromServices] IBlobContainerProvider containers,
         [FromServices] BearerTokenService bearerTokenService,
         CancellationToken cancellationToken)
     {
@@ -95,56 +88,26 @@ public class PullRequestEndpoints
         if (tokenError != null)
             return tokenError;
 
-        if (string.IsNullOrEmpty(pullRequest) ||
-            pullRequest.Any(character => character < '0' || character > '9'))
-        {
+        if (string.IsNullOrEmpty(request.Commit) || string.IsNullOrEmpty(request.Author))
             return Results.BadRequest(new { status = "Invalid pull request number for an Azure Batch pool" });
-        }
 
-        if (!DateTime.TryParseExact(
-                dateTime,
-                "yyyy-MM-dd'T'HH:mm:ss",
-                System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal |
-                    System.Globalization.DateTimeStyles.AdjustToUniversal,
-                out DateTime parsedDateTime))
-        {
-            return Results.BadRequest(new
-            {
-                status = "dateTime must be a UTC timestamp in yyyy-MM-ddTHH:mm:ss format"
-            });
-        }
+        DateTime now = DateTime.UtcNow;
+        string name = Utilities.PullRequest.CreateName(request.PullRequest, now);
 
-        string poolName = Utilities.PullRequestUtility.CreateName(pullRequest, parsedDateTime);
-        if (poolName.Length > 64 || $"{poolName}-storage".Length > 63)
-            return Results.BadRequest(new { status = "Invalid pull request number for an Azure Batch pool" });
-        string containerName = Utilities.PullRequestUtility.CreateAzureStorageContainerName(poolName);
-
-        if (await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit, cancellationToken) != null)
-            return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} already exists" });
-
-        string? primaryAccessKey = configuration["AzureBatch:PrimaryAccessKey"];
-        if (string.IsNullOrWhiteSpace(primaryAccessKey))
-            throw new InvalidOperationException("AzureBatch:PrimaryAccessKey is not configured.");
-
-        poolCreator.CreatePool(primaryAccessKey, poolName);
-        await containers.CreateContainerIfNotExistsAsync(containerName, cancellationToken);
-        DateTimeOffset uploadSasExpiresOn = DateTimeOffset.UtcNow.Add(UploadSasLifetime);
-        Uri uploadSas = containers.GenerateUploadSasUri(containerName, uploadSasExpiresOn);
+        Utilities.Azure.CreatePool(name);
+        Uri uploadSas = Utilities.Azure.CreateStorage(name);
 
         AcceptanceJobEntity pr = new()
         {
             Id = Guid.NewGuid(),
-            Name = poolName,
-            PullRequestNumber = pullRequest,
-            Commit = commit,
-            Author = author,
-            OpenTime = parsedDateTime,
-            StartTime = parsedDateTime,
+            Name = name,
+            PullRequestNumber = request.PullRequest,
+            Commit = request.Commit,
+            Author = request.Author,
+            OpenTime = now,
             NumberOfTasks = 0,
             NumberOfTasksCompleted = 0,
-            Status = PullRequestStatus.Created,
-            EndTime = parsedDateTime
+            Status = PullRequestStatus.Created
         };
 
         await db.PullRequests.AddAsync(pr, cancellationToken);
@@ -243,9 +206,7 @@ public class PullRequestEndpoints
         
         return Results.Ok(new { status = "ok" });
     }
-
-    /// <summary>Reports a completed task after its output has been uploaded to Azure storage.</summary>
-    public sealed record JobCompleteJSON(string PullRequest, string Commit, string Path, double Time, string[] Data, string ContainerName);
+    
     /// <summary>Records that a task completed and increments the completed-task count once.</summary>
     /// <param name="db">Database context used to update the completion count.</param>
     /// <param name="request">Request containing the run container, completed file path, elapsed time, and job data.</param>
@@ -262,11 +223,12 @@ public class PullRequestEndpoints
     /// }
     /// </code>
     /// </example>
-    public async static Task<IResult> JobComplete(AcceptanceTestsDbContext db, [FromBody]JobCompleteJSON request, CancellationToken cancellationToken)
+    public async static Task<IResult> JobComplete(
+        [FromBody] JobCompleteRequest request, 
+        [FromServices] AcceptanceTestsDbContext db,
+        CancellationToken cancellationToken)
     {
-        string pullRequest = request.PullRequest;
-        if (string.IsNullOrEmpty(pullRequest))
-            return Results.BadRequest(new { status = "Json fragment missing pullRequest number" });
+        int pullRequest = request.PullRequest;
 
         string commit = request.Commit;
         if (string.IsNullOrEmpty(commit))
@@ -305,8 +267,7 @@ public class PullRequestEndpoints
             return Results.Conflict(new { status = "The container does not identify the current run" });
         }
 
-        if (pr.PullRequestNumber != pullRequest || pr.Commit != commit ||
-            pr.ContainerName != request.ContainerName)
+        if (pr.PullRequestNumber != pullRequest || pr.Commit != commit)
             return Results.Conflict(new { status = "The container does not identify the current run" });
 
         // Mark the task and increment the count in one transaction. The predicate also
@@ -342,7 +303,7 @@ public class PullRequestEndpoints
     /// <example>
     /// <code>Get(db, "11745", "e027fb703d8a8ee8688bdf80b862a4ebb71dbddf")</code>
     /// </example>
-    public async static Task<IResult> Get(AcceptanceTestsDbContext db, string pullRequest, string commit)
+    public async static Task<IResult> Get(AcceptanceTestsDbContext db, int pullRequest, string commit)
     {
         AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit);
         if (pr == null)
@@ -357,7 +318,7 @@ public class PullRequestEndpoints
     /// <summary>Gets the database fetch status for a run.</summary>
     public async static Task<IResult> GetDatabaseFetch(
         AcceptanceTestsDbContext db,
-        string pullRequest,
+        int pullRequest,
         string commit,
         string containerName,
         CancellationToken cancellationToken)
@@ -403,7 +364,7 @@ public class PullRequestEndpoints
     /// <example>
     /// <code>Delete(db, "123", "a1b2c3d")</code>
     /// </example>
-    public async static Task<IResult> Delete(AcceptanceTestsDbContext db, string pullRequest, string commit)
+    public async static Task<IResult> Delete(AcceptanceTestsDbContext db, int pullRequest, string commit)
     {
         await using var transaction = await db.Database.BeginTransactionAsync();
         AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit);
@@ -467,7 +428,7 @@ public class PullRequestEndpoints
     /// <param name="commit">Commit hash identifying the revision.</param>
     /// <param name="cancellationToken">Cancels the query.</param>
     private async static Task<AcceptanceJobEntity?> GetCurrentPullRequestFromDBWithoutTracking(
-        AcceptanceTestsDbContext db, string pullRequest, string commit, CancellationToken cancellationToken = default)
+        AcceptanceTestsDbContext db, int pullRequest, string commit, CancellationToken cancellationToken = default)
     {
         return await db.CurrentPullRequests.AsNoTracking().FirstOrDefaultAsync(row =>
             row.PullRequestNumber == pullRequest &&
