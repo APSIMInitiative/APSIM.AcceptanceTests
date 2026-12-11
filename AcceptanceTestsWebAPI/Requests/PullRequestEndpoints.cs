@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using AcceptanceTestsWebAPI.Data;
 using AcceptanceTestsWebAPI.Services;
+using AcceptanceTestsWebAPI.Utilities;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -14,13 +15,15 @@ public class PullRequestEndpoints
 {
     private static readonly TimeSpan UploadSasLifetime = TimeSpan.FromMinutes(60);
 
-    /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
+    public sealed record AuthResponse(string Status, string Token, DateTimeOffset ExpiresOn);
     public sealed record VerifyRequest(int PullRequest, string Author, string Actor);
     public sealed record VerifyResponse(string Status, string Token);
-    public sealed record AuthResponse(string Status, string Token, DateTimeOffset ExpiresOn);
+    public sealed record OpenRequest(int PullRequest, string Commit, string Author);
+    public sealed record OpenResponse(string Status, string Token, Guid Id, Uri UploadSas);
+    public sealed record StartRequest(Guid id, string[] Paths);
 
     public static IResult Auth(
-        [FromHeader(Name = "X-Admin-Bootstrap-Key")] string? bootstrapKey,
+        [FromHeader(Name = "X-API-Key")] string? bootstrapKey,
         [FromServices] IConfiguration configuration,
         [FromServices] BearerTokenService bearerTokenService)
     {
@@ -29,16 +32,6 @@ public class PullRequestEndpoints
 
         BearerTokenService.IssueResult token = bearerTokenService.IssueReusableToken(BearerTokenService.Purposes.AdminAccess);
         return Results.Ok(new AuthResponse("ok", token.Token, token.ExpiresOn));
-    }
-
-    private static bool IsReusableTokenValidForAnyPurpose(
-        BearerTokenService bearerTokenService,
-        string? authorizationHeader,
-        params string[] purposes)
-    {
-        return purposes.Any(purpose =>
-            bearerTokenService.ValidateReusableToken(authorizationHeader, purpose) ==
-                BearerTokenService.ReusableTokenValidationResult.Valid);
     }
 
     /// <summary>Creates a pull request record for the specified commit.</summary>
@@ -64,7 +57,7 @@ public class PullRequestEndpoints
             return Results.Forbid();
 
         //if both are allowed, login into github and get details of all authors on PR
-        IEnumerable<string> allAuthors = await Utilities.GitHub.GetPullRequestAuthorsAsync(request.PullRequest);
+        IEnumerable<string> allAuthors = await GitHub.GetPullRequestAuthorsAsync(request.PullRequest);
         foreach(string author in allAuthors)
             if (!whitelist.Contains(author))
                 return Results.Forbid();
@@ -74,9 +67,6 @@ public class PullRequestEndpoints
         //if everyone is on the whitelist, happy times
         return Results.Ok(new VerifyResponse("ok", openToken.Token));
     }
-
-    public sealed record OpenRequest(int PullRequest, string Commit, string Author);
-    public sealed record OpenResponse(string Status, string Token, Guid Id, Uri UploadSas);
 
     /// <summary>Creates a pull request record and container, returning the initial upload SAS.</summary>
     /// <param name="db">Database context used to create the record.</param>
@@ -101,7 +91,7 @@ public class PullRequestEndpoints
         [FromServices] BearerTokenService bearerTokenService,
         CancellationToken cancellationToken)
     {
-        IResult? tokenError = await ValidateBearerOrOneTimeTokenAsync(bearerTokenService, authorizationHeader, BearerTokenService.Purposes.Open, cancellationToken);
+        IResult? tokenError = await BearerToken.ValidateBearerOrOneTimeTokenAsync(bearerTokenService, authorizationHeader, BearerTokenService.Purposes.Open, cancellationToken);
         if (tokenError != null)
             return tokenError;
 
@@ -179,25 +169,18 @@ public class PullRequestEndpoints
                 Encoding.UTF8.GetBytes(configuredKey));
     }
 
-    /// <summary>Identifies the run to start and the job paths it will execute.</summary>
-    public sealed record StartJSON(Guid id, string[] Paths);
-
     /// <summary>Starts an acceptance job for a pull request and records its task paths.</summary>
     /// <param name="request">Request containing the run ID returned by Open and its job paths.</param>
     /// <param name="db">Database context used to update the record.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     public async static Task<IResult> Start(
         [FromHeader(Name = "Authorization")] string? authorizationHeader,
-        [FromBody]StartJSON request,
+        [FromBody]StartRequest request,
         [FromServices] AcceptanceTestsDbContext db,
         [FromServices] BearerTokenService bearerTokenService,
         CancellationToken cancellationToken)
     {
-        IResult? tokenError = await ValidateBearerOrOneTimeTokenAsync(
-            bearerTokenService,
-            authorizationHeader,
-            BearerTokenService.Purposes.Start,
-            cancellationToken);
+        IResult? tokenError = await BearerToken.ValidateBearerOrOneTimeTokenAsync(bearerTokenService, authorizationHeader, BearerTokenService.Purposes.Start, cancellationToken);
         if (tokenError != null)
             return tokenError;
 
@@ -491,38 +474,6 @@ public class PullRequestEndpoints
             row.Commit == commit, cancellationToken);
     }
 
-    private static async Task<IResult?> ValidateBearerOrOneTimeTokenAsync(
-        BearerTokenService bearerTokenService,
-        string? authorizationHeader,
-        string expectedPurpose,
-        CancellationToken cancellationToken)
-    {
-        BearerTokenService.ReusableTokenValidationResult reusableResult =
-            bearerTokenService.ValidateReusableToken(authorizationHeader, BearerTokenService.Purposes.EndpointAccess);
-        if (reusableResult == BearerTokenService.ReusableTokenValidationResult.Valid)
-            return null;
-
-        bool isAdminToken = IsReusableTokenValidForAnyPurpose(
-            bearerTokenService,
-            authorizationHeader,
-            BearerTokenService.Purposes.AdminAccess);
-        if (isAdminToken)
-            return null;
-
-        BearerTokenService.ValidationResult result = await bearerTokenService.ConsumeIfOneTimeTokenAsync(
-            authorizationHeader,
-            expectedPurpose,
-            cancellationToken);
-
-        return result switch
-        {
-            BearerTokenService.ValidationResult.NotOneTimeToken => Results.Unauthorized(),
-            BearerTokenService.ValidationResult.Consumed => null,
-            BearerTokenService.ValidationResult.AlreadyUsedOrExpired => Results.Conflict(
-                new { status = "One-time token has already been used or expired" }),
-            BearerTokenService.ValidationResult.WrongPurpose => Results.Unauthorized(),
-            _ => Results.Unauthorized()
-        };
-    }
+    
 
 }
