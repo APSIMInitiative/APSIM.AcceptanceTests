@@ -49,7 +49,8 @@ public class Azure
     public static string CreatePool(string name)
     {
         CloudPool pool = GetPool(name);
-        ResizePool(name, true, pool);
+        ResizePool(pool, true);
+        pool.Commit();
         return pool.DisplayName;
     }
 
@@ -179,11 +180,8 @@ public class Azure
     /// <summary>Resizes a pool by locating a pool with a specific name and applying an autoscal script.</summary>
     /// <param name="primaryAccessKey">An Azure batch account primary access key.</param>
     /// <param name="poolName">The name of the Azure batch pool for this run.</param>
-    public static void ResizePool(string name, bool fixedSize, CloudPool? pool = null)
+    public static void ResizePool(CloudPool pool, bool fixedSize)
     {
-        if (pool == null)
-            pool = GetPool(name);
-
         if (fixedSize)
         {
             pool.AutoScaleEnabled = false;
@@ -195,8 +193,6 @@ public class Azure
             pool.AutoScaleFormula = autoScaleScript;
             pool.AutoScaleEvaluationInterval = TimeSpan.FromMinutes(5);
         }
-
-        pool.Commit();
     }
 
     /// <summary>
@@ -217,7 +213,7 @@ public class Azure
         //check if pool exists, go get it if it does
         CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
         if (pool != null)
-            pool = batchClient.PoolOperations.GetPool(poolName);
+            return batchClient.PoolOperations.GetPool(poolName);
 
         if (pool == null && !createIfNotExists)
             throw new Exception($"Tried to fetch pool {poolName} but it does not exist");
@@ -250,7 +246,7 @@ public class Azure
             pool.Commit();
         }
 
-        return pool;
+        return batchClient.PoolOperations.GetPool(poolName);
     }
 
     /// <summary>
