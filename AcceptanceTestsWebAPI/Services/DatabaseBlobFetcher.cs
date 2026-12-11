@@ -1,7 +1,6 @@
 using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Options;
 
 namespace AcceptanceTestsWebAPI.Services;
@@ -11,8 +10,7 @@ namespace AcceptanceTestsWebAPI.Services;
 /// </summary>
 public sealed class DatabaseBlobFetcher(
     IOptions<DatabaseFetchOptions> options,
-    IWebHostEnvironment environment,
-    IBlobContainerProvider containers) : IDatabaseBlobFetcher
+    IWebHostEnvironment environment) : IDatabaseBlobFetcher
 {
     public async Task<int> FetchAsync(Guid runId, string containerName, CancellationToken cancellationToken)
     {
@@ -23,7 +21,7 @@ public sealed class DatabaseBlobFetcher(
         string root = Path.GetFullPath(settings.Directory, environment.ContentRootPath);
         string runDirectory = Path.Combine(root, runId.ToString("D"));
         System.IO.Directory.CreateDirectory(runDirectory);
-        BlobContainerClient client = containers.GetContainer(containerName);
+        BlobContainerClient client = Utilities.Azure.GetStorage(containerName);
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);        
         int downloaded = 0;
 

@@ -1,7 +1,7 @@
 namespace AcceptanceTestsWebAPI.Data;
 
 /// <summary>Tracks one-time JWT issuance and usage.</summary>
-public class SingleUseTokenEntity
+public class BearerTokenEntity
 {
     public Guid Id { get; set; }
     public string Jti { get; set; } = string.Empty;

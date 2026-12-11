@@ -8,7 +8,7 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace AcceptanceTestsWebAPI.Services;
 
-public class SingleUseTokenOptions
+public class BearerTokenOptions
 {
     public string Issuer { get; set; } = string.Empty;
     public string Audience { get; set; } = string.Empty;
@@ -16,10 +16,12 @@ public class SingleUseTokenOptions
     public int LifetimeMinutes { get; set; } = 10;
 }
 
-public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleUseTokenOptions> optionsAccessor, TimeProvider timeProvider)
+public class BearerTokenService(AcceptanceTestsDbContext db, IOptions<BearerTokenOptions> optionsAccessor, TimeProvider timeProvider)
 {
     public static class Purposes
     {
+        public const string EndpointAccess = "endpoint-access";
+        public const string AdminAccess = "admin-access";
         public const string Open = "open";
         public const string Start = "start";
     }
@@ -28,16 +30,59 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
 
     public enum ValidationResult
     {
-        NotSingleUseToken = 0,
+        NotOneTimeToken = 0,
         Consumed = 1,
         Invalid = 2,
         WrongPurpose = 3,
         AlreadyUsedOrExpired = 4
     }
 
+    public enum ReusableTokenValidationResult
+    {
+        Valid = 0,
+        MissingOrInvalid = 1,
+        WrongPurpose = 2,
+        OneTimeTokenNotAllowed = 3
+    }
+
     private const string PurposeClaim = "otp_purpose";
+    private const string AccessPurposeClaim = "access_purpose";
+    private const string TokenTypeClaim = "token_type";
+    private const string OneTimeTokenType = "single_use";
+    private const string EndpointAccessTokenType = "endpoint_access";
     private readonly JwtSecurityTokenHandler tokenHandler = new();
-    private readonly SingleUseTokenOptions options = optionsAccessor.Value;
+    private readonly BearerTokenOptions options = optionsAccessor.Value;
+
+    public IssueResult IssueReusableToken(string purpose)
+    {
+        ValidateOptions();
+
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        DateTimeOffset expiresOn = now.AddMinutes(options.LifetimeMinutes);
+
+        List<Claim> claims =
+        [
+            new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
+            new Claim(AccessPurposeClaim, purpose),
+            new Claim(TokenTypeClaim, EndpointAccessTokenType)
+        ];
+
+        byte[] keyBytes = Encoding.UTF8.GetBytes(options.SigningKey);
+        SigningCredentials credentials = new(
+            new SymmetricSecurityKey(keyBytes),
+            SecurityAlgorithms.HmacSha256);
+
+        JwtSecurityToken token = new(
+            issuer: options.Issuer,
+            audience: options.Audience,
+            claims: claims,
+            notBefore: now.UtcDateTime,
+            expires: expiresOn.UtcDateTime,
+            signingCredentials: credentials);
+
+        string tokenValue = tokenHandler.WriteToken(token);
+        return new IssueResult(tokenValue, expiresOn);
+    }
 
     public async Task<IssueResult> IssueAsync(string purpose, CancellationToken cancellationToken)
     {
@@ -50,7 +95,8 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
         List<Claim> claims =
         [
             new Claim(JwtRegisteredClaimNames.Jti, jti),
-            new Claim(PurposeClaim, purpose)
+            new Claim(PurposeClaim, purpose),
+            new Claim(TokenTypeClaim, OneTimeTokenType)
         ];
 
         byte[] keyBytes = Encoding.UTF8.GetBytes(options.SigningKey);
@@ -68,7 +114,7 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
 
         string tokenValue = tokenHandler.WriteToken(token);
 
-        SingleUseTokenEntity row = new()
+        BearerTokenEntity row = new()
         {
             Id = Guid.NewGuid(),
             Jti = jti,
@@ -78,13 +124,13 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
             UsedAtUtc = null
         };
 
-        await db.SingleUseTokens.AddAsync(row, cancellationToken);
+        await db.BearerTokens.AddAsync(row, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
 
         return new IssueResult(tokenValue, expiresOn);
     }
 
-    public async Task<ValidationResult> ConsumeIfSingleUseTokenAsync(
+    public async Task<ValidationResult> ConsumeIfOneTimeTokenAsync(
         string? authorizationHeader,
         string expectedPurpose,
         CancellationToken cancellationToken)
@@ -92,10 +138,10 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
         ValidateOptions();
 
         if (!TryGetBearerToken(authorizationHeader, out string tokenValue))
-            return ValidationResult.NotSingleUseToken;
+            return ValidationResult.NotOneTimeToken;
 
         if (!tokenHandler.CanReadToken(tokenValue))
-            return ValidationResult.NotSingleUseToken;
+            return ValidationResult.NotOneTimeToken;
 
         JwtSecurityToken parsed = tokenHandler.ReadJwtToken(tokenValue);
         bool hasManagedIssuer = string.Equals(parsed.Issuer, options.Issuer, StringComparison.Ordinal);
@@ -103,7 +149,7 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
         bool hasPurposeClaim = parsed.Claims.Any(c => c.Type == PurposeClaim);
 
         if (!hasManagedIssuer || !hasManagedAudience || !hasPurposeClaim)
-            return ValidationResult.NotSingleUseToken;
+            return ValidationResult.NotOneTimeToken;
 
         ClaimsPrincipal principal;
         try
@@ -138,7 +184,7 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
 
         DateTime nowUtc = timeProvider.GetUtcNow().UtcDateTime;
 
-        int updated = await db.SingleUseTokens
+        int updated = await db.BearerTokens
             .Where(row =>
                 row.Jti == jti &&
                 row.Purpose == expectedPurpose &&
@@ -152,6 +198,51 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
             return ValidationResult.Consumed;
 
         return ValidationResult.AlreadyUsedOrExpired;
+    }
+
+    public ReusableTokenValidationResult ValidateReusableToken(
+        string? authorizationHeader,
+        string expectedPurpose)
+    {
+        ValidateOptions();
+
+        if (!TryGetBearerToken(authorizationHeader, out string tokenValue) ||
+            !tokenHandler.CanReadToken(tokenValue))
+        {
+            return ReusableTokenValidationResult.MissingOrInvalid;
+        }
+
+        ClaimsPrincipal principal;
+        try
+        {
+            TokenValidationParameters validation = new()
+            {
+                ValidateIssuer = true,
+                ValidIssuer = options.Issuer,
+                ValidateAudience = true,
+                ValidAudience = options.Audience,
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(options.SigningKey)),
+                ValidateLifetime = true,
+                ClockSkew = TimeSpan.FromSeconds(30)
+            };
+
+            principal = tokenHandler.ValidateToken(tokenValue, validation, out _);
+        }
+        catch
+        {
+            return ReusableTokenValidationResult.MissingOrInvalid;
+        }
+
+        string? tokenType = principal.FindFirstValue(TokenTypeClaim);
+        if (string.Equals(tokenType, OneTimeTokenType, StringComparison.Ordinal))
+            return ReusableTokenValidationResult.OneTimeTokenNotAllowed;
+
+        string? purpose = principal.FindFirstValue(AccessPurposeClaim);
+        if (!string.Equals(purpose, expectedPurpose, StringComparison.Ordinal))
+            return ReusableTokenValidationResult.WrongPurpose;
+
+        return ReusableTokenValidationResult.Valid;
     }
 
     private static bool TryGetBearerToken(string? authorizationHeader, out string tokenValue)
@@ -174,13 +265,13 @@ public class SingleUseTokenService(AcceptanceTestsDbContext db, IOptions<SingleU
             string.IsNullOrWhiteSpace(options.Audience) ||
             string.IsNullOrWhiteSpace(options.SigningKey))
         {
-            throw new InvalidOperationException("SingleUseJwt options are not configured.");
+            throw new InvalidOperationException("BearerJwt options are not configured.");
         }
 
         if (options.SigningKey.Length < 32)
-            throw new InvalidOperationException("SingleUseJwt:SigningKey must be at least 32 characters long.");
+            throw new InvalidOperationException("BearerJwt:SigningKey must be at least 32 characters long.");
 
         if (options.LifetimeMinutes <= 0)
-            throw new InvalidOperationException("SingleUseJwt:LifetimeMinutes must be greater than zero.");
+            throw new InvalidOperationException("BearerJwt:LifetimeMinutes must be greater than zero.");
     }
 }
