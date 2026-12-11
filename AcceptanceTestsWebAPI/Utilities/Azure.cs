@@ -210,7 +210,7 @@ public class Azure
         BatchSharedKeyCredentials batchCredentials = new(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, _batchKey);
         using BatchClient batchClient = BatchClient.Open(batchCredentials);
 
-        CloudPool pool = batchClient.PoolOperations.ListPools().First(p => p.Id == poolName);
+        CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
         if (pool == null && !createIfNotExists)
             throw new Exception($"Tried to fetch pool {poolName} but it does not exist");
         
