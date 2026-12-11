@@ -49,17 +49,17 @@ public class PullRequestEndpoints
 
         //check if actor is allowed
         if (!whitelist.Contains(request.Actor))
-            return Results.Forbid();
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
 
         //check if PR author is allowed
         if (!whitelist.Contains(request.Author))
-            return Results.Forbid();
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
 
         //if both are allowed, login into github and get details of all authors on PR
         IEnumerable<string> allAuthors = await GitHub.GetPullRequestAuthorsAsync(request.PullRequest);
         foreach(string author in allAuthors)
             if (!whitelist.Contains(author))
-                return Results.Forbid();
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
 
         BearerTokenService.IssueResult openToken = await bearerTokenService.IssueAsync(BearerTokenService.Purposes.Open, cancellationToken);
 
