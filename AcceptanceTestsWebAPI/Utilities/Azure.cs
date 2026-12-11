@@ -186,13 +186,17 @@ public class Azure
 
         if (fixedSize)
         {
-            pool.TargetDedicatedComputeNodes = NODES_PER_JOB;
             pool.AutoScaleEnabled = false;
+            pool.TargetDedicatedComputeNodes = NODES_PER_JOB;
         }
         else
         {
-            pool.EnableAutoScale(autoScaleScript, TimeSpan.FromMinutes(5));
+            pool.AutoScaleEnabled = true;
+            pool.AutoScaleFormula = autoScaleScript;
+            pool.AutoScaleEvaluationInterval = TimeSpan.FromMinutes(5);
         }
+
+        pool.Commit();
     }
 
     /// <summary>
@@ -210,7 +214,11 @@ public class Azure
         BatchSharedKeyCredentials batchCredentials = new(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, _batchKey);
         using BatchClient batchClient = BatchClient.Open(batchCredentials);
 
+        //check if pool exists, go get it if it does
         CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
+        if (pool != null)
+            pool = batchClient.PoolOperations.GetPool(poolName);
+
         if (pool == null && !createIfNotExists)
             throw new Exception($"Tried to fetch pool {poolName} but it does not exist");
         
