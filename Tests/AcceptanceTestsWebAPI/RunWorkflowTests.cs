@@ -448,7 +448,7 @@ public sealed class RunWorkflowTests
         var fetch = (IValueHttpResult)await PullRequestEndpoints.GetDatabaseFetch(
             resultDb, "123", "abc", fixture.GetContainerName("run-one"), CancellationToken.None);
         Assert.Equal(oldRunId, Assert.IsType<PullRequestEndpoints.DatabaseFetchResponse>(fetch.Value).RunId);
-        await PullRequestEndpoints.Delete(resultDb, "12345678", "123", "abc");
+        await PullRequestEndpoints.Delete(resultDb, "123", "abc");
         Assert.Empty(await resultDb.PullRequests.ToListAsync());
         Assert.Empty(await resultDb.Tasks.ToListAsync());
     }

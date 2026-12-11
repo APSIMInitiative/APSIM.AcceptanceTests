@@ -1,8 +1,5 @@
-using System.Text;
 using System.Threading.RateLimiting;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
 using AcceptanceTestsWebAPI.Data;
 using AcceptanceTestsWebAPI.Services;
@@ -29,12 +26,10 @@ public class Builder
         builder.Configuration
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Auth:Password"] = Environment.GetEnvironmentVariable("Ava_Auth__Password"),
-                ["Auth:Username"] = Environment.GetEnvironmentVariable("Ava_Auth__Username"),
-                ["Jwt:Issuer"] = Environment.GetEnvironmentVariable("Ava_Jwt__Issuer"),
-                ["Jwt:Audience"] = Environment.GetEnvironmentVariable("Ava_Jwt__Audience"),
-                ["Jwt:SigningKey"] = Environment.GetEnvironmentVariable("Ava_Jwt__SigningKey"),
-                ["Jwt:TokenExpiryMinutes"] = Environment.GetEnvironmentVariable("Ava_Jwt__TokenExpiryMinutes")
+                ["BearerJwt:Issuer"] = Environment.GetEnvironmentVariable("Ava_Jwt__Issuer"),
+                ["BearerJwt:Audience"] = Environment.GetEnvironmentVariable("Ava_Jwt__Audience"),
+                ["BearerJwt:SigningKey"] = Environment.GetEnvironmentVariable("Ava_Jwt__SigningKey"),
+                ["BearerJwt:TokenExpiryMinutes"] = Environment.GetEnvironmentVariable("Ava_Jwt__TokenExpiryMinutes")
             });
 
         builder.Services.AddProblemDetails();
@@ -58,40 +53,10 @@ public class Builder
         builder.Services.AddDbContext<AcceptanceTestsDbContext>(options =>
             options.UseSqlite(builder.Configuration.GetConnectionString("AcceptanceTestsDb")));
 
-        builder.Services.AddAuthorization();
         builder.Services.AddDataProtection();
 
-        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
-        {
-            string issuer = builder.Configuration["Jwt:Issuer"] ??
-                throw new InvalidOperationException("Jwt:Issuer is not configured.");
-            string audience = builder.Configuration["Jwt:Audience"] ??
-                throw new InvalidOperationException("Jwt:Audience is not configured.");
-            string signingKey = builder.Configuration["Jwt:SigningKey"] ??
-                throw new InvalidOperationException("Jwt:SigningKey is not configured.");
-
-            options.TokenValidationParameters = new TokenValidationParameters
-            {
-                ValidateIssuer = true,
-                ValidIssuer = issuer,
-                ValidateAudience = true,
-                ValidAudience = audience,
-                ValidateIssuerSigningKey = true,
-                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(signingKey)),
-                ValidateLifetime = true,
-                ClockSkew = TimeSpan.FromMinutes(1),
-                RoleClaimType = "role"
-            };
-        });
-
-        builder.Services.AddAuthorization(options =>
-        {
-            options.AddPolicy("AdminOnly", policy =>
-                policy.RequireRole("admin", "developer"));
-        });
-
-        builder.Services.Configure<SingleUseTokenOptions>(builder.Configuration.GetSection("SingleUseJwt"));
-        builder.Services.AddScoped<SingleUseTokenService, SingleUseTokenService>();
+        builder.Services.Configure<BearerTokenOptions>(builder.Configuration.GetSection("BearerJwt"));
+        builder.Services.AddScoped<BearerTokenService, BearerTokenService>();
         builder.Services.AddSingleton(TimeProvider.System);
 
         builder.Services.AddRateLimiter(options =>

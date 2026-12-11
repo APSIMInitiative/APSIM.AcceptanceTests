@@ -17,6 +17,29 @@ public class PullRequestEndpoints
     /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
     public sealed record VerifyRequest(int PullRequest, string Author, string Actor);
     public sealed record VerifyResponse(string Status, string Token);
+    public sealed record AuthResponse(string Status, string Token, DateTimeOffset ExpiresOn);
+
+    public static IResult Auth(
+        [FromHeader(Name = "X-Admin-Bootstrap-Key")] string? bootstrapKey,
+        [FromServices] IConfiguration configuration,
+        [FromServices] BearerTokenService bearerTokenService)
+    {
+        if (!IsValidAdminAuthKey(configuration, bootstrapKey))
+            return Results.Unauthorized();
+
+        BearerTokenService.IssueResult token = bearerTokenService.IssueReusableToken(BearerTokenService.Purposes.AdminAccess);
+        return Results.Ok(new AuthResponse("ok", token.Token, token.ExpiresOn));
+    }
+
+    private static bool IsReusableTokenValidForAnyPurpose(
+        BearerTokenService bearerTokenService,
+        string? authorizationHeader,
+        params string[] purposes)
+    {
+        return purposes.Any(purpose =>
+            bearerTokenService.ValidateReusableToken(authorizationHeader, purpose) ==
+                BearerTokenService.ReusableTokenValidationResult.Valid);
+    }
 
     /// <summary>Creates a pull request record for the specified commit.</summary>
     /// <param name="db">Database context used to create the record.</param>
@@ -27,7 +50,7 @@ public class PullRequestEndpoints
     /// <param name="poolCreator">Creates the Azure Batch pool.</param>
     public async static Task<IResult> Verify(
         [FromBody]VerifyRequest request,
-        [FromServices] SingleUseTokenService singleUseTokenService,
+        [FromServices] BearerTokenService bearerTokenService,
         CancellationToken cancellationToken)
     {
         List<string> whitelist = ["par456", "ric394"]; //for testing
@@ -46,10 +69,10 @@ public class PullRequestEndpoints
             if (!whitelist.Contains(author))
                 return Results.Forbid();
 
-        SingleUseTokenService.IssueResult token = await singleUseTokenService.IssueAsync(SingleUseTokenService.Purposes.Open, cancellationToken);
+        BearerTokenService.IssueResult openToken = await bearerTokenService.IssueAsync(BearerTokenService.Purposes.Open, cancellationToken);
 
         //if everyone is on the whitelist, happy times
-        return Results.Ok(new VerifyResponse("ok", token.Token));
+        return Results.Ok(new VerifyResponse("ok", openToken.Token));
     }
 
     public sealed record OpenRequest(int PullRequest, string Commit, string Author);
@@ -61,7 +84,6 @@ public class PullRequestEndpoints
     /// <param name="commit">Commit hash identifying the revision, such as <c>a1b2c3d</c>.</param>
     /// <param name="author">Author's name, such as <c>octocat</c>.</param>
     /// <param name="dateTime">UTC timestamp in <c>yyyy-MM-ddTHH:mm:ss</c> format.</param>
-    /// <param name="apiKey">The upload-SAS issuance key sent in the request header.</param>
     /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
     /// <param name="poolCreator">Creates the Azure Batch pool.</param>
     /// <param name="containers">Creates the run's Azure Blob Storage container.</param>
@@ -71,22 +93,15 @@ public class PullRequestEndpoints
         string commit,
         string author,
         string dateTime,
-        [FromHeader(Name = "X-Upload-Sas-Key")] string? apiKey,
         [FromHeader(Name = "Authorization")] string? authorizationHeader,
         [FromServices] AcceptanceTestsDbContext db,
         [FromServices] IConfiguration configuration,
         [FromServices] IAzurePoolCreator poolCreator,
         [FromServices] IBlobContainerProvider containers,
-        [FromServices] SingleUseTokenService singleUseTokenService,
+        [FromServices] BearerTokenService bearerTokenService,
         CancellationToken cancellationToken)
     {
-        if (!IsValidUploadSasApiKey(configuration, apiKey))
-            return Results.Unauthorized();
-        IResult? tokenError = await ValidateSingleUseTokenAsync(
-            singleUseTokenService,
-            authorizationHeader,
-            SingleUseTokenService.Purposes.Open,
-            cancellationToken);
+        IResult? tokenError = await ValidateBearerOrOneTimeTokenAsync(bearerTokenService, authorizationHeader, BearerTokenService.Purposes.Open, cancellationToken);
         if (tokenError != null)
             return tokenError;
 
@@ -145,22 +160,23 @@ public class PullRequestEndpoints
         await db.PullRequests.AddAsync(pr, cancellationToken);
         await db.SaveChangesAsync(cancellationToken);
 
-        SingleUseTokenService.IssueResult startToken = await singleUseTokenService.IssueAsync(SingleUseTokenService.Purposes.Start, cancellationToken);
+        BearerTokenService.IssueResult startToken = await bearerTokenService.IssueAsync(BearerTokenService.Purposes.Start, cancellationToken);
 
         return Results.Ok(new OpenResponse("ok", startToken.Token, pr.Id, uploadSas));
     }
 
-    private static bool IsValidUploadSasApiKey(IConfiguration configuration, string? apiKey)
+    private static bool IsValidAdminAuthKey(IConfiguration configuration, string? bootstrapKey)
     {
-        string? configuredApiKey = configuration["UploadSas:ApiKey"];
-        if (string.IsNullOrWhiteSpace(configuredApiKey))
-            throw new InvalidOperationException("UploadSas:ApiKey is not configured.");
-        if (configuredApiKey.Length < 32)
-            throw new InvalidOperationException("UploadSas:ApiKey must be at least 32 characters long.");
+        string? configuredKey = configuration["BearerJwt:SigningKey"];
+        if (string.IsNullOrWhiteSpace(configuredKey))
+            throw new InvalidOperationException("BearerJwt:SigningKey is not configured.");
+        if (configuredKey.Length < 32)
+            throw new InvalidOperationException("BearerJwt:SigningKey must be at least 32 characters long.");
 
-        return !string.IsNullOrEmpty(apiKey) &&
+        return !string.IsNullOrEmpty(bootstrapKey) &&
             CryptographicOperations.FixedTimeEquals(
-                Encoding.UTF8.GetBytes(apiKey), Encoding.UTF8.GetBytes(configuredApiKey));
+                Encoding.UTF8.GetBytes(bootstrapKey),
+                Encoding.UTF8.GetBytes(configuredKey));
     }
 
     /// <summary>Identifies the run to start and the job paths it will execute.</summary>
@@ -171,16 +187,16 @@ public class PullRequestEndpoints
     /// <param name="db">Database context used to update the record.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     public async static Task<IResult> Start(
-        [FromBody]StartJSON request,
         [FromHeader(Name = "Authorization")] string? authorizationHeader,
+        [FromBody]StartJSON request,
         [FromServices] AcceptanceTestsDbContext db,
-        [FromServices] SingleUseTokenService singleUseTokenService,
+        [FromServices] BearerTokenService bearerTokenService,
         CancellationToken cancellationToken)
     {
-        IResult? tokenError = await ValidateSingleUseTokenAsync(
-            singleUseTokenService,
+        IResult? tokenError = await ValidateBearerOrOneTimeTokenAsync(
+            bearerTokenService,
             authorizationHeader,
-            SingleUseTokenService.Purposes.Start,
+            BearerTokenService.Purposes.Start,
             cancellationToken);
         if (tokenError != null)
             return tokenError;
@@ -399,48 +415,32 @@ public class PullRequestEndpoints
 
     /// <summary>Deletes all jobs for the specified pull request and commit when the token is valid.</summary>
     /// <param name="db">Database context used to remove the record.</param>
-    /// <param name="token">Authorization token required by this endpoint.</param>
     /// <param name="pullRequest">Pull request number of the record to delete, such as <c>123</c>.</param>
     /// <param name="commit">Commit hash of the record to delete, such as <c>a1b2c3d</c>.</param>
     /// <example>
-    /// <code>Delete(db, token, "123", "a1b2c3d")</code>
+    /// <code>Delete(db, "123", "a1b2c3d")</code>
     /// </example>
-    public async static Task<IResult> Delete(AcceptanceTestsDbContext db, string token, string pullRequest, string commit)
+    public async static Task<IResult> Delete(AcceptanceTestsDbContext db, string pullRequest, string commit)
     {
-        if (token == "12345678")
-        {
-            await using var transaction = await db.Database.BeginTransactionAsync();
-            AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit);
-            if (pr == null)
-                return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} was not found in the database" });
-            
-            await db.PullRequests.Where(row => row.PullRequestNumber == pullRequest && row.Commit == commit).ExecuteDeleteAsync();
-            await transaction.CommitAsync();
-            return Results.Ok(new { status = "ok" });
-        }
-        else
-        {
-            return Results.BadRequest(new { status = $"" });
-        }
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit);
+        if (pr == null)
+            return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} was not found in the database" });
+
+        await db.PullRequests.Where(row => row.PullRequestNumber == pullRequest && row.Commit == commit).ExecuteDeleteAsync();
+        await transaction.CommitAsync();
+        return Results.Ok(new { status = "ok" });
     }
 
     /// <summary>Deletes all job attempts when the token is valid.</summary>
     /// <param name="db">Database context containing the records to remove.</param>
-    /// <param name="token">Authorization token required by this endpoint.</param>
     /// <example>
-    /// <code>DeleteAll(db, token)</code>
+    /// <code>DeleteAll(db)</code>
     /// </example>
-    public async static Task<IResult> DeleteAll(AcceptanceTestsDbContext db, string token)
+    public async static Task<IResult> DeleteAll(AcceptanceTestsDbContext db)
     {
-        if (token == "12345678")
-        {
-            await db.PullRequests.ExecuteDeleteAsync();
-            return Results.Ok(new { status = "ok" });
-        }
-        else
-        {
-            return Results.BadRequest(new { status = $"" });
-        }
+        await db.PullRequests.ExecuteDeleteAsync();
+        return Results.Ok(new { status = "ok" });
     }
 
     /// <summary>Finds a specific job by its globally unique name.</summary>
@@ -491,24 +491,36 @@ public class PullRequestEndpoints
             row.Commit == commit, cancellationToken);
     }
 
-    private static async Task<IResult?> ValidateSingleUseTokenAsync(
-        SingleUseTokenService singleUseTokenService,
+    private static async Task<IResult?> ValidateBearerOrOneTimeTokenAsync(
+        BearerTokenService bearerTokenService,
         string? authorizationHeader,
         string expectedPurpose,
         CancellationToken cancellationToken)
     {
-        SingleUseTokenService.ValidationResult result = await singleUseTokenService.ConsumeIfSingleUseTokenAsync(
+        BearerTokenService.ReusableTokenValidationResult reusableResult =
+            bearerTokenService.ValidateReusableToken(authorizationHeader, BearerTokenService.Purposes.EndpointAccess);
+        if (reusableResult == BearerTokenService.ReusableTokenValidationResult.Valid)
+            return null;
+
+        bool isAdminToken = IsReusableTokenValidForAnyPurpose(
+            bearerTokenService,
+            authorizationHeader,
+            BearerTokenService.Purposes.AdminAccess);
+        if (isAdminToken)
+            return null;
+
+        BearerTokenService.ValidationResult result = await bearerTokenService.ConsumeIfOneTimeTokenAsync(
             authorizationHeader,
             expectedPurpose,
             cancellationToken);
 
         return result switch
         {
-            SingleUseTokenService.ValidationResult.NotSingleUseToken => null,
-            SingleUseTokenService.ValidationResult.Consumed => null,
-            SingleUseTokenService.ValidationResult.AlreadyUsedOrExpired => Results.Conflict(
+            BearerTokenService.ValidationResult.NotOneTimeToken => Results.Unauthorized(),
+            BearerTokenService.ValidationResult.Consumed => null,
+            BearerTokenService.ValidationResult.AlreadyUsedOrExpired => Results.Conflict(
                 new { status = "One-time token has already been used or expired" }),
-            SingleUseTokenService.ValidationResult.WrongPurpose => Results.Unauthorized(),
+            BearerTokenService.ValidationResult.WrongPurpose => Results.Unauthorized(),
             _ => Results.Unauthorized()
         };
     }
