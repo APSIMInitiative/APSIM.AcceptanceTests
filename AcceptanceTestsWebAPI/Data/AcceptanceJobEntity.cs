@@ -16,7 +16,7 @@ public class AcceptanceJobEntity
 
     /// <summary>Pull request number.</summary>
     [Required]
-    public string PullRequestNumber { get; set; } = string.Empty;
+    public int PullRequestNumber { get; set; } = 0;
 
     /// <summary>Commit hash identifying the revision under test.</summary>
     [Required]
@@ -33,18 +33,16 @@ public class AcceptanceJobEntity
     public int NumberOfTasksCompleted { get; set; } = 0;
 
     /// <summary>Time this run started, or the record was opened before its first run.</summary>
-    public DateTime StartTime { get; set; } = DateTime.UtcNow;
+    public DateTime OpenTime { get; set; } = DateTime.UtcNow;
+
+    /// <summary>Time this run started, or the record was opened before its first run.</summary>
+    public DateTime StartTime { get; set; } = DateTime.UnixEpoch;
 
     /// <summary>Time this run closed or timed out; initially set to its start time.</summary>
-    public DateTime EndTime { get; set; } = DateTime.UtcNow;
+    public DateTime EndTime { get; set; } = DateTime.UnixEpoch;
 
     /// <summary>Execution status of this attempt.</summary>
     public PullRequestStatus Status { get; set; } = PullRequestStatus.Created;
-
-    /// <summary>Azure container holding this attempt's outputs, once started.</summary>
-    [NotMapped]
-    [JsonIgnore]
-    public string ContainerName => string.IsNullOrEmpty(Name) ? string.Empty : $"{Name}-storage";
 
     /// <summary>Current state of the database download.</summary>
     [JsonIgnore]

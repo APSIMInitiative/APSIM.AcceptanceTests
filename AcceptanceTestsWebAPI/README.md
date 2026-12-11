@@ -22,7 +22,16 @@ enabled.** The destructive test endpoints use a hard-coded placeholder token,
 not real authentication, and use GET requests. Do not expose this API to
 untrusted networks without appropriate access controls.
 
-The global rate limiter allows 300 requests per minute per client IP.
+The global rate limiter allows 300 requests per minute per client IP. Opening a
+pull request creates an Azure Batch pool and may incur costs.
+
+## Azure Batch configuration
+
+Set `AzureBatch__PrimaryAccessKey` in the environment or `.env` file. It
+overrides `AzureBatch:PrimaryAccessKey` in `appsettings.json`; do not store the
+key in a committed settings file. Pool names use the UTC timestamp and pull
+request number, for example `2026-10-15-04-03-22-acceptance-tests-pr-123`.
+Pool creation must succeed before the initial job record is saved.
 
 ## API endpoints
 
@@ -30,8 +39,8 @@ The global rate limiter allows 300 requests per minute per client IP.
 | --- | --- | --- |
 | GET | `/api` | API status |
 | GET | `/api/health` | Health response |
-| GET | `/api/pr/open` | Create the initial job record; query: `pullRequest`, `commit`, `author` |
-| POST | `/api/pr/start` | Start the initial job or a new attempt |
+| GET | `/api/pr/open` | Create pool/run/container and return run ID and upload SAS; requires `X-Upload-Sas-Key` |
+| POST | `/api/pr/start` | Start the run using its ID and job paths |
 | POST | `/api/pr/jobcomplete` | Record completion of a task path |
 | GET | `/api/pr/get` | Get the current job; query: `pullRequest`, `commit` |
 | GET | `/api/pr/list` | List current jobs |
@@ -42,25 +51,56 @@ The global rate limiter allows 300 requests per minute per client IP.
 Deleting records also deletes their task records; it does not delete downloaded
 files or Azure containers.
 
-Open a PR and commit before starting its first job. A start request requires a
-non-empty list of distinct paths and a UTC timestamp in `yyyy-MM-ddTHH:mm:ss`
-format, without fractional seconds or a time-zone suffix.
-The timestamp determines the Azure job name and its storage container. Each
-rerun must produce a distinct job name for that PR and commit:
+Open a PR and commit before starting its first job. The open request requires a
+UTC `dateTime` in `yyyy-MM-ddTHH:mm:ss` format, without fractional seconds or a
+time-zone suffix. It determines the initial Azure job name and storage container.
+Use the returned run `id` in the start request with a non-empty list of job paths.
+The configured storage account key must be enabled for shared-key access.
+The open request also requires the `X-Upload-Sas-Key` header, configured on the
+API as `UploadSas__ApiKey` and stored as a GitHub Actions secret.
 
-Invalid start requests return HTTP 400 with a `status` array containing all
-request-validation errors.
+```http
+GET /api/pr/open?pullRequest=123&commit=a1b2c3d&author=octocat&dateTime=2026-10-15T04%3A03%3A22
+X-Upload-Sas-Key: <UPLOAD_SAS_API_KEY>
+```
+
+The response includes the run `id` and `uploadSas`. The SAS URL identifies the
+container, grants create/write access, and expires 60 minutes after issuance.
+Treat it as a bearer credential and do not log it.
 
 ```http
 POST /api/pr/start
 Content-Type: application/json
 
 {
-  "pullRequest": "123",
-  "commit": "a1b2c3d",
-  "paths": ["Tests/Wheat.apsimx", "Tests/Barley.apsimx"],
-  "dateTime": "2026-10-15T04:03:22"
+  "id": "<run id from the open response>",
+  "paths": ["Tests/Wheat.apsimx", "Tests/Barley.apsimx"]
 }
+```
+
+### Direct uploads from GitHub Actions
+
+Set `UploadSas:ApiKey` on the API using the `UploadSas__ApiKey` environment
+variable, and store the same value as a GitHub Actions secret named
+`UPLOAD_SAS_API_KEY`. Use a random value of at least 32 characters. This is a
+separate API secret, not the Azure storage key. The SAS returned by `/api/pr/open`
+is the upload URL for the run; it expires 60 minutes after issuance. Upload
+files directly to blob paths beneath its container, then report task completion.
+Keep the SAS URI out of logs.
+
+For example, after receiving the response, a GitHub Actions Bash step can
+upload a small file directly with `curl`:
+
+```bash
+upload_uri="$(jq -r '.uploadSas' sas-response.json)"
+echo "::add-mask::$upload_uri"
+sas_base="${upload_uri%%\?*}"
+sas_query="${upload_uri#*\?}"
+echo "::add-mask::$sas_query"
+curl --fail --silent --show-error --request PUT \
+  --header "x-ms-blob-type: BlockBlob" \
+  --upload-file ./report.pdf \
+  "${sas_base}/documents/report.pdf?${sas_query}"
 ```
 
 Once a task's outputs have been uploaded, report its completion:
@@ -91,16 +131,17 @@ For the state transitions, retries and polling example, see
 Database downloads are temporarily disabled. Completed runs remain queued
 until the fetch worker is re-enabled.
 
-Set `DatabaseFetch:StorageAccountUri` to the HTTPS URI of the Azure storage
-account and `DatabaseFetch:Directory` to a directory on persistent storage.
-Environment variables `DatabaseFetch__StorageAccountUri` and
-`DatabaseFetch__Directory` can override these settings. The configured default
+Set `DatabaseFetch:StorageAccountName` and `DatabaseFetch:StorageAccountKey`
+using environment variables `DatabaseFetch__StorageAccountName` and
+`DatabaseFetch__StorageAccountKey`. Keep the account key secret; do not commit
+it to configuration files. Set `DatabaseFetch:Directory` to a directory on
+persistent storage with `DatabaseFetch__Directory`. The configured default
 download directory is `FetchedDatabases`, relative to the API content root.
 Mount it on persistent storage when running in a container.
 
-The worker uses `DefaultAzureCredential`; its identity needs permission to list
-and read blobs. Once all tasks complete, it downloads `.db` blobs from the
-`databases/` prefix to `<download directory>/<job ID>/<path under databases/>`.
+The storage account key grants the API access to create containers and list
+and read blobs. Once all tasks complete, the worker downloads `.db` blobs from
+the `databases/` prefix to `<download directory>/<job ID>/<path under databases/>`.
 An empty listing succeeds with zero files. Failed downloads are retried; fetch
 status and errors are available from `/api/pr/fetch`.
 

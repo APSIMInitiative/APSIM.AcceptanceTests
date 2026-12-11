@@ -47,7 +47,7 @@ public class DatabaseManager : BackgroundService
 
             foreach (AcceptanceJobEntity pr in pullRequestsRunning)
             {
-                double minutesPassed = (DateTime.Now - pr.StartTime).TotalMinutes;
+                double minutesPassed = (DateTime.UtcNow - pr.StartTime).TotalMinutes;
                 if (pr.NumberOfTasks > 0 && pr.NumberOfTasks == pr.NumberOfTasksCompleted)
                     await CloseCompletedRunAsync(db, pr, stoppingToken);
                 else if (minutesPassed > 30)

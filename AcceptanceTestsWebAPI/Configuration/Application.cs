@@ -1,9 +1,3 @@
-using System.ComponentModel;
-using System.Net.Mail;
-using System.Reflection;
-using System.Security.Claims;
-using System.Text;
-using System.Text.Json;
 using AcceptanceTestsWebAPI.Data;
 using Microsoft.EntityFrameworkCore;
 
@@ -35,8 +29,10 @@ public class Application
 
         app.UseHttpsRedirection();
         app.UseRateLimiter();
-        //app.UseAuthentication();
-        //app.UseAuthorization();
+
+        string primaryAccessKey = app.Configuration["Azure:PrimaryAccessKey"] ?? "";
+        string storageAccountKey = app.Configuration["Azure:StorageAccountKey"] ?? "";
+        Utilities.Azure.Configure(primaryAccessKey, storageAccountKey);
 
         return app;
     }

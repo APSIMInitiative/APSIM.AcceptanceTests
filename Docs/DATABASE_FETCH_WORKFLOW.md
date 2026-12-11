@@ -30,28 +30,26 @@ by container name.
 
 ## End-to-end sequence
 
-1. **Register the pull request.** `GET /api/pr/open` creates a pull request
-   record for a pull request number, commit and author. The API requires this
-   record before a run can start.
-2. **Start a run.** `POST /api/pr/start` supplies the pull request, commit,
-   exact Azure container name and a non-empty list of distinct job paths. The
-   container name is the Azure job name with `-storage` appended.
-   `PullRequestEndpoints.Start` validates the request, starts the existing
-   created job on the first run, or creates a new current job for a rerun.
-   It records a task for each path and sets the job to `Running`. The job's
-   fetch state starts in `WaitingForJobs`. The job name (without `-storage`)
-   is stored in `AcceptanceJobEntity.Name`, and its container name is derived
-   from that value. A job name cannot be reused for a run of the same pull
-   request and commit; a running job cannot be started again.
+1. **Register the pull request.** `GET /api/pr/open` creates the Azure pool,
+   initial run record and its storage container for the pull request number,
+   commit, author and UTC timestamp. It requires the `X-Upload-Sas-Key` API
+   secret and returns a container-scoped upload SAS with the response. The API
+   requires this record before a run can start. The SAS expires 60 minutes
+   after issuance and is used for the run's direct uploads.
+2. **Start a run.** `POST /api/pr/start` supplies the run `id` returned by
+   `/api/pr/open` and a non-empty list of job paths. `PullRequestEndpoints.Start`
+   sets the opened run to `Running` and records its task count. The job name
+   (without `-storage`) is stored in `AcceptanceJobEntity.Name`, and its
+   container name is derived from that value.
 3. **Upload and report each task.** The external runner uploads its output
-   to Azure, then calls `POST /api/pr/jobcomplete` with the same pull request,
-   commit and container name, plus the task path and result data. Each distinct
-   task increments the completed count once. Repeating a completed task's
-   notification is safe while that run is still current; unknown paths and
-   notifications for a superseded run are rejected. A task may produce no
-   database, but must report completion only after all of its uploads finish.
-   The endpoint requires at least one non-empty `data` item, but does not
-   persist `data` or `time`.
+   directly to Azure using the SAS URL, then calls `POST /api/pr/jobcomplete`
+   with the same pull request, commit and container name, plus the task path
+   and result data. Each distinct task increments the completed count once.
+   Repeating a completed task's notification is safe while that run is still
+   current; unknown paths and notifications for a superseded run are rejected.
+   A task may produce no database, but must report completion only after all
+   of its uploads finish. The endpoint requires at least one non-empty `data`
+   item, but does not persist `data` or `time`.
 4. **Queue the fetch.** Every 15 seconds, `DatabaseManager` checks running
    jobs. When all tasks have reported completion, it closes the API's job
    record and changes the fetch state to `Pending` in one atomic SQLite
@@ -63,7 +61,7 @@ by container name.
    and calls `DatabaseBlobFetcher` with the run ID and container name. The
    fetcher lists blobs under `databases/` in that container and downloads
    `.db` files, including those in nested directories.
-6. **Record the outcome.** On success, the worker changes the run to
+5. **Record the outcome.** On success, the worker changes the run to
    `Completed` and stores the number of files downloaded. An empty listing is
    successful and produces a count of zero. On failure it logs the exception,
    records a generic error, and schedules a retry. Call
@@ -87,7 +85,7 @@ Examples of the request bodies and deployment settings are in the
 | [`DatabaseManager`](../AcceptanceTestsWebAPI/Data/DatabaseManager.cs) | Polls running pull requests, closes completed runs and queues downloads, or marks incomplete runs as timed out. |
 | [`DatabaseFetchWorker`](../AcceptanceTestsWebAPI/Services/DatabaseFetchWorker.cs) | Polls the durable queue, claims and renews leases, calls the fetcher, and records success or schedules retries. |
 | [`IDatabaseBlobFetcher`](../AcceptanceTestsWebAPI/Services/IDatabaseBlobFetcher.cs) and [`DatabaseBlobFetcher`](../AcceptanceTestsWebAPI/Services/DatabaseBlobFetcher.cs) | Define and implement downloading the database files for one run. |
-| [`IBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/IBlobContainerProvider.cs) and [`AzureBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/AzureBlobContainerProvider.cs) | Obtain a container client for the configured Azure account using `DefaultAzureCredential`. |
+| [`IBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/IBlobContainerProvider.cs) and [`AzureBlobContainerProvider`](../AcceptanceTestsWebAPI/Services/AzureBlobContainerProvider.cs) | Obtain a container client for the configured Azure account using its account key. |
 | [`DatabaseFetchOptions`](../AcceptanceTestsWebAPI/Services/DatabaseFetchOptions.cs) | Holds the storage account URI and local download directory. |
 | [`Builder`](../AcceptanceTestsWebAPI/Configuration/Builder.cs) and [`Application`](../AcceptanceTestsWebAPI/Configuration/Application.cs) | Register the services and SQLite context, and apply EF Core migrations at startup except in the `Testing` environment. |
 
@@ -116,13 +114,18 @@ exception details.
 
 ## Blob selection and local files
 
-- Configure `DatabaseFetch:StorageAccountUri` as the HTTPS storage account
-  URI and `DatabaseFetch:Directory` as the download root. Environment variables
-  `DatabaseFetch__StorageAccountUri` and `DatabaseFetch__Directory` override
-  these settings. Relative directories resolve against the API content root.
-- `AzureBlobContainerProvider` uses `DefaultAzureCredential`. The identity
-  needs permission to list and read blobs in the run's containers, such as
-  the Storage Blob Data Reader role. Keep credentials out of configuration files.
+- Configure `DatabaseFetch:StorageAccountName` and
+  `DatabaseFetch:StorageAccountKey` with environment variables
+  `DatabaseFetch__StorageAccountName` and `DatabaseFetch__StorageAccountKey`.
+  The account key is secret; do not commit it to configuration files.
+  `DatabaseFetch:Directory` (overridden by `DatabaseFetch__Directory`) is the
+  download root. Relative directories resolve against the API content root.
+- `AzureBlobContainerProvider` authenticates with the configured storage
+  account key, which grants the API access to create containers and list/read
+  blobs. Rotate the key through the storage account when needed.
+- Configure `UploadSas:ApiKey` with the `UploadSas__ApiKey` environment
+  variable, and store the same separate issuance key as a GitHub Actions
+  secret. The API key is not the Azure storage account key.
 - The fetcher lists the `databases/` prefix and selects `.db` extensions
   case-insensitively. For example, `databases/wheat/results.db` is saved as
   `<download-root>/<run-id>/wheat/results.db`.

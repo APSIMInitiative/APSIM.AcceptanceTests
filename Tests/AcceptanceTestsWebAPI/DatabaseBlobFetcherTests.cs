@@ -88,6 +88,12 @@ public sealed class DatabaseBlobFetcherTests
     private sealed class FakeProvider(BlobContainerClient client) : IBlobContainerProvider
     {
         public BlobContainerClient GetContainer(string containerName) => client;
+
+        public Task CreateContainerIfNotExistsAsync(string containerName, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+
+        public Uri GenerateUploadSasUri(string containerName, DateTimeOffset expiresOn) =>
+            throw new NotSupportedException("SAS generation is not used by blob fetcher tests.");
     }
 
     private sealed class FakeContainer(Dictionary<string, string> blobs) : BlobContainerClient

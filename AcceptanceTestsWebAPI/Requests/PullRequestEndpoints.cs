@@ -1,5 +1,7 @@
-using System.Text.RegularExpressions;
+using System.Security.Cryptography;
+using System.Text;
 using AcceptanceTestsWebAPI.Data;
+using AcceptanceTestsWebAPI.Services;
 using AcceptanceTestsWebAPI.Utilities;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
@@ -11,137 +13,200 @@ namespace AcceptanceTestsWebAPI.Requests;
 /// <summary>Handles pull request lifecycle, job completion and database-fetch status requests.</summary>
 public class PullRequestEndpoints
 {
+    public sealed record AuthResponse(string Status, string Token, DateTimeOffset ExpiresOn);
+    public sealed record VerifyRequest(int PullRequest, string Author, string Actor);
+    public sealed record VerifyResponse(string Status, string Token);
+    public sealed record OpenRequest(int PullRequest, string Commit, string Author);
+    public sealed record OpenResponse(string Status, string Token, Guid Id, Uri UploadSas);
+    public sealed record StartRequest(Guid id, string[] Paths);
+    public sealed record JobCompleteRequest(int PullRequest, string Commit, string Path, double Time, string[] Data, string ContainerName);
+
+    public static IResult Auth(
+        [FromHeader(Name = "X-API-Key")] string? bootstrapKey,
+        [FromServices] IConfiguration configuration,
+        [FromServices] BearerTokenService bearerTokenService)
+    {
+        if (!IsValidAdminAuthKey(configuration, bootstrapKey))
+            return Results.Unauthorized();
+
+        BearerTokenService.IssueResult token = bearerTokenService.IssueReusableToken(BearerTokenService.Purposes.AdminAccess);
+        return Results.Ok(new AuthResponse("ok", token.Token, token.ExpiresOn));
+    }
+
     /// <summary>Creates a pull request record for the specified commit.</summary>
     /// <param name="db">Database context used to create the record.</param>
     /// <param name="pullRequest">Pull request number, such as <c>123</c>.</param>
     /// <param name="commit">Commit hash identifying the revision, such as <c>a1b2c3d</c>.</param>
     /// <param name="author">Author's name, such as <c>octocat</c>.</param>
-    /// <example>
-    /// <code>Open(db, "123", "a1b2c3d", "octocat")</code>
-    /// </example>
-    public async static Task<IResult> Open(AcceptanceTestsDbContext db, string pullRequest, string commit, string author)
+    /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
+    /// <param name="poolCreator">Creates the Azure Batch pool.</param>
+    public async static Task<IResult> Verify(
+        [FromBody]VerifyRequest request,
+        [FromServices] BearerTokenService bearerTokenService,
+        CancellationToken cancellationToken)
     {
-        if (await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit) != null)
-            return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} already exists" });
+        List<string> whitelist = ["par456", "ric394"]; //for testing
 
-        DateTime now = DateTime.Now;
+        //check if actor is allowed
+        if (!whitelist.Contains(request.Actor))
+            return Results.Forbid();
+
+        //check if PR author is allowed
+        if (!whitelist.Contains(request.Author))
+            return Results.Forbid();
+
+        //if both are allowed, login into github and get details of all authors on PR
+        IEnumerable<string> allAuthors = await GitHub.GetPullRequestAuthorsAsync(request.PullRequest);
+        foreach(string author in allAuthors)
+            if (!whitelist.Contains(author))
+                return Results.Forbid();
+
+        BearerTokenService.IssueResult openToken = await bearerTokenService.IssueAsync(BearerTokenService.Purposes.Open, cancellationToken);
+
+        //if everyone is on the whitelist, happy times
+        return Results.Ok(new VerifyResponse("ok", openToken.Token));
+    }
+
+    /// <summary>Creates a pull request record and container, returning the initial upload SAS.</summary>
+    /// <param name="db">Database context used to create the record.</param>
+    /// <param name="pullRequest">Pull request number, such as <c>123</c>.</param>
+    /// <param name="commit">Commit hash identifying the revision, such as <c>a1b2c3d</c>.</param>
+    /// <param name="author">Author's name, such as <c>octocat</c>.</param>
+    /// <param name="dateTime">UTC timestamp in <c>yyyy-MM-ddTHH:mm:ss</c> format.</param>
+    /// <param name="configuration">Application configuration containing the Azure Batch access key.</param>
+    /// <param name="poolCreator">Creates the Azure Batch pool.</param>
+    /// <param name="containers">Creates the run's Azure Blob Storage container.</param>
+    /// <param name="cancellationToken">Cancels asynchronous operations.</param>
+    public async static Task<IResult> Open(
+        [FromHeader(Name = "Authorization")] string? authorizationHeader,
+        [FromBody]OpenRequest request,
+        [FromServices] AcceptanceTestsDbContext db,
+        [FromServices] BearerTokenService bearerTokenService,
+        CancellationToken cancellationToken)
+    {
+        IResult? tokenError = await BearerToken.ValidateBearerOrOneTimeTokenAsync(bearerTokenService, authorizationHeader, BearerTokenService.Purposes.Open, cancellationToken);
+        if (tokenError != null)
+            return tokenError;
+
+        if (string.IsNullOrEmpty(request.Commit) || string.IsNullOrEmpty(request.Author))
+            return Results.BadRequest(new { status = "Invalid pull request number for an Azure Batch pool" });
+
+        DateTime now = DateTime.UtcNow;
+        string name = Utilities.PullRequest.CreateName(request.PullRequest, now);
+
+        Utilities.Azure.CreatePool(name);
+        Uri uploadSas = Utilities.Azure.CreateStorage(name);
+
         AcceptanceJobEntity pr = new()
         {
             Id = Guid.NewGuid(),
-            PullRequestNumber = pullRequest,
-            Commit = commit,
-            Author = author,
-            StartTime = now,
+            Name = name,
+            PullRequestNumber = request.PullRequest,
+            Commit = request.Commit,
+            Author = request.Author,
+            OpenTime = now,
             NumberOfTasks = 0,
             NumberOfTasksCompleted = 0,
-            Status = PullRequestStatus.Created,
-            EndTime = now
+            Status = PullRequestStatus.Created
         };
 
-        await db.PullRequests.AddAsync(pr);
-        await db.SaveChangesAsync();
+        await db.PullRequests.AddAsync(pr, cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
 
-        return Results.Ok(new { status = "ok" });
+        BearerTokenService.IssueResult startToken = await bearerTokenService.IssueAsync(BearerTokenService.Purposes.Start, cancellationToken);
+
+        return Results.Ok(new OpenResponse("ok", startToken.Token, pr.Id, uploadSas));
     }
 
-    /// <summary>Identifies a job's task paths and the UTC timestamp used to create its name.</summary>
-    public sealed record StartJSON(string PullRequest, string Commit, string[] Paths, string Datetime);
+    private static bool IsValidAdminAuthKey(IConfiguration configuration, string? bootstrapKey)
+    {
+        string? configuredKey = configuration["BearerJwt:SigningKey"];
+        if (string.IsNullOrWhiteSpace(configuredKey))
+            throw new InvalidOperationException("BearerJwt:SigningKey is not configured.");
+        if (configuredKey.Length < 32)
+            throw new InvalidOperationException("BearerJwt:SigningKey must be at least 32 characters long.");
+
+        return !string.IsNullOrEmpty(bootstrapKey) &&
+            CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(bootstrapKey),
+                Encoding.UTF8.GetBytes(configuredKey));
+    }
 
     /// <summary>Starts an acceptance job for a pull request and records its task paths.</summary>
+    /// <param name="request">Request containing the run ID returned by Open and its job paths.</param>
     /// <param name="db">Database context used to update the record.</param>
-    /// <param name="request">Request containing the pull request, commit, distinct job paths and UTC start timestamp.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <example>
-    /// <code>
-    /// {
-    ///   "pullRequest": "123",
-    ///   "commit": "a1b2c3d",
-    ///   "paths": ["Tests/Wheat.apsimx"],
-    ///   "dateTime": "2026-10-15T04:03:22"
-    /// }
-    /// </code>
-    /// </example>
-    public async static Task<IResult> Start(AcceptanceTestsDbContext db, [FromBody]StartJSON request, CancellationToken cancellationToken)
+    public async static Task<IResult> Start(
+        [FromHeader(Name = "Authorization")] string? authorizationHeader,
+        [FromBody]StartRequest request,
+        [FromServices] AcceptanceTestsDbContext db,
+        [FromServices] BearerTokenService bearerTokenService,
+        CancellationToken cancellationToken)
     {
-        List<string> errors = PullRequestUtility.ValidateStartRequest(request, out DateTime parsedDateTime);
-        if (errors.Count > 0)
-            return Results.BadRequest(new { status = errors });
+        IResult? tokenError = await BearerToken.ValidateBearerOrOneTimeTokenAsync(bearerTokenService, authorizationHeader, BearerTokenService.Purposes.Start, cancellationToken);
+        if (tokenError != null)
+            return tokenError;
 
-        string pullRequestNumber = request.PullRequest;
-        string commit = request.Commit;
-        string jobName = PullRequestUtility.CreateName(pullRequestNumber, parsedDateTime);
+        if (request.id == Guid.Empty)
+            return Results.BadRequest(new { status = "Json fragment missing valid run id" });
 
-        AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(
-            db, pullRequestNumber, commit, cancellationToken);
+        if (request.Paths == null || request.Paths.Length == 0)
+            return Results.BadRequest(new { status = "Json fragment missing list of job paths" });
+
+        if (request.Paths.Any(string.IsNullOrWhiteSpace))
+            return Results.BadRequest(new { status = "Json fragment contains an invalid job path" });
+
+        if (request.Paths.Distinct(StringComparer.Ordinal).Count() != request.Paths.Length)
+            return Results.BadRequest(new { status = "Job paths must be unique within a run" });
+
+        AcceptanceJobEntity? pr = await db.CurrentPullRequests.AsNoTracking().FirstOrDefaultAsync(
+            row => row.Id == request.id,
+            cancellationToken);
+
         if (pr == null)
-            return Results.BadRequest(new { status = $"Pull Request with number {pullRequestNumber} and commit hash {commit} was not found in the database" });
+            return Results.NotFound(new { status = $"Run with id {request.id} was not found" });
 
         if (pr.Status == PullRequestStatus.Running)
-            return Results.BadRequest(new { status = $"Pull Request with number {pullRequestNumber} and commit hash {commit} is already running" });
+            return Results.Conflict(new { status = $"Pull Request with id {request.id} is already running" });
 
-        if (await db.PullRequests.AnyAsync(run => run.Name == jobName, cancellationToken))
-            return Results.Conflict(new
-            {
-                status = "The job name has already been used"
-            });
-
-        DateTime startTime = DateTime.Now;
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        Guid runId = string.IsNullOrEmpty(pr.ContainerName) ? pr.Id : Guid.NewGuid();
-        var current = db.CurrentPullRequests.Where(row => row.Id == pr.Id &&
-            row.Status != PullRequestStatus.Running);
-        int updated;
         try
         {
-            if (string.IsNullOrEmpty(pr.ContainerName))
-            {
-                updated = await current.ExecuteUpdateAsync(setters => setters
+            int started = await db.CurrentPullRequests
+                .Where(row => row.Id == request.id && row.Status == pr.Status)
+                .ExecuteUpdateAsync(setters => setters
                     .SetProperty(row => row.NumberOfTasks, request.Paths.Length)
                     .SetProperty(row => row.NumberOfTasksCompleted, 0)
-                    .SetProperty(row => row.Name, jobName)
-                    .SetProperty(row => row.StartTime, startTime)
-                    .SetProperty(row => row.EndTime, startTime)
+                    .SetProperty(row => row.StartTime, DateTime.UtcNow)
                     .SetProperty(row => row.Status, PullRequestStatus.Running), cancellationToken);
-            }
-            else
-            {
-                updated = await current.ExecuteUpdateAsync(
-                    setters => setters.SetProperty(row => row.EndTime, row => row.EndTime),
-                    cancellationToken);
-                if (updated == 1)
-                {
-                    db.PullRequests.Add(new AcceptanceJobEntity
-                    {
-                        Id = runId, Name = jobName, PullRequestNumber = pr.PullRequestNumber,
-                        Commit = pr.Commit, Author = pr.Author,
-                        NumberOfTasks = request.Paths.Length, NumberOfTasksCompleted = 0,
-                        StartTime = startTime, EndTime = startTime, Status = PullRequestStatus.Running
-                    });
-                }
-            }
-            if (updated == 0)
-                return Results.Conflict(new { status = "The pull request is already running" });
+            if (started == 0)
+                return Results.Conflict(new { status = $"Pull Request with id {request.id} is already running" });
 
-            db.Tasks.AddRange(request.Paths.Select(path => new AcceptanceTaskEntity { RunId = runId, Path = path }));
+            db.Tasks.AddRange(request.Paths.Select(path => new AcceptanceTaskEntity
+            {
+                RunId = request.id,
+                Path = path
+            }));
             await db.SaveChangesAsync(cancellationToken);
         }
-        catch (SqliteException exception) when (IsJobNameUniqueConstraintViolation(exception))
+        catch (DbUpdateException)
         {
-            return Results.Conflict(new { status = "The job name has already been used" });
+            return Results.Problem("Failed to start run due to a database update error.");
         }
-        catch (DbUpdateException exception) when (
-            exception.InnerException is SqliteException sqliteException &&
-            IsJobNameUniqueConstraintViolation(sqliteException))
-        {
-            return Results.Conflict(new { status = "The job name has already been used" });
-        }
-        await transaction.CommitAsync(cancellationToken);
 
+        //Database is updated, start off jobs to azure
+        try
+        {
+            Utilities.Azure.CreateJobs(request.Paths, pr.Name, pr.PullRequestNumber);
+        }
+        catch (DbUpdateException)
+        {
+            return Results.Problem("Failed to start run due to a database update error.");
+        }
+        
         return Results.Ok(new { status = "ok" });
     }
-
-    /// <summary>Reports a completed task after its output has been uploaded to Azure storage.</summary>
-    public sealed record JobCompleteJSON(string PullRequest, string Commit, string Path, double Time, string[] Data, string ContainerName);
+    
     /// <summary>Records that a task completed and increments the completed-task count once.</summary>
     /// <param name="db">Database context used to update the completion count.</param>
     /// <param name="request">Request containing the run container, completed file path, elapsed time, and job data.</param>
@@ -158,11 +223,12 @@ public class PullRequestEndpoints
     /// }
     /// </code>
     /// </example>
-    public async static Task<IResult> JobComplete(AcceptanceTestsDbContext db, [FromBody]JobCompleteJSON request, CancellationToken cancellationToken)
+    public async static Task<IResult> JobComplete(
+        [FromBody] JobCompleteRequest request, 
+        [FromServices] AcceptanceTestsDbContext db,
+        CancellationToken cancellationToken)
     {
-        string pullRequest = request.PullRequest;
-        if (string.IsNullOrEmpty(pullRequest))
-            return Results.BadRequest(new { status = "Json fragment missing pullRequest number" });
+        int pullRequest = request.PullRequest;
 
         string commit = request.Commit;
         if (string.IsNullOrEmpty(commit))
@@ -201,8 +267,7 @@ public class PullRequestEndpoints
             return Results.Conflict(new { status = "The container does not identify the current run" });
         }
 
-        if (pr.PullRequestNumber != pullRequest || pr.Commit != commit ||
-            pr.ContainerName != request.ContainerName)
+        if (pr.PullRequestNumber != pullRequest || pr.Commit != commit)
             return Results.Conflict(new { status = "The container does not identify the current run" });
 
         // Mark the task and increment the count in one transaction. The predicate also
@@ -238,7 +303,7 @@ public class PullRequestEndpoints
     /// <example>
     /// <code>Get(db, "11745", "e027fb703d8a8ee8688bdf80b862a4ebb71dbddf")</code>
     /// </example>
-    public async static Task<IResult> Get(AcceptanceTestsDbContext db, string pullRequest, string commit)
+    public async static Task<IResult> Get(AcceptanceTestsDbContext db, int pullRequest, string commit)
     {
         AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit);
         if (pr == null)
@@ -253,7 +318,7 @@ public class PullRequestEndpoints
     /// <summary>Gets the database fetch status for a run.</summary>
     public async static Task<IResult> GetDatabaseFetch(
         AcceptanceTestsDbContext db,
-        string pullRequest,
+        int pullRequest,
         string commit,
         string containerName,
         CancellationToken cancellationToken)
@@ -294,48 +359,32 @@ public class PullRequestEndpoints
 
     /// <summary>Deletes all jobs for the specified pull request and commit when the token is valid.</summary>
     /// <param name="db">Database context used to remove the record.</param>
-    /// <param name="token">Authorization token required by this endpoint.</param>
     /// <param name="pullRequest">Pull request number of the record to delete, such as <c>123</c>.</param>
     /// <param name="commit">Commit hash of the record to delete, such as <c>a1b2c3d</c>.</param>
     /// <example>
-    /// <code>Delete(db, token, "123", "a1b2c3d")</code>
+    /// <code>Delete(db, "123", "a1b2c3d")</code>
     /// </example>
-    public async static Task<IResult> Delete(AcceptanceTestsDbContext db, string token, string pullRequest, string commit)
+    public async static Task<IResult> Delete(AcceptanceTestsDbContext db, int pullRequest, string commit)
     {
-        if (token == "12345678")
-        {
-            await using var transaction = await db.Database.BeginTransactionAsync();
-            AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit);
-            if (pr == null)
-                return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} was not found in the database" });
-            
-            await db.PullRequests.Where(row => row.PullRequestNumber == pullRequest && row.Commit == commit).ExecuteDeleteAsync();
-            await transaction.CommitAsync();
-            return Results.Ok(new { status = "ok" });
-        }
-        else
-        {
-            return Results.BadRequest(new { status = $"" });
-        }
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        AcceptanceJobEntity? pr = await GetCurrentPullRequestFromDBWithoutTracking(db, pullRequest, commit);
+        if (pr == null)
+            return Results.BadRequest(new { status = $"Pull Request with number {pullRequest} and commit hash {commit} was not found in the database" });
+
+        await db.PullRequests.Where(row => row.PullRequestNumber == pullRequest && row.Commit == commit).ExecuteDeleteAsync();
+        await transaction.CommitAsync();
+        return Results.Ok(new { status = "ok" });
     }
 
     /// <summary>Deletes all job attempts when the token is valid.</summary>
     /// <param name="db">Database context containing the records to remove.</param>
-    /// <param name="token">Authorization token required by this endpoint.</param>
     /// <example>
-    /// <code>DeleteAll(db, token)</code>
+    /// <code>DeleteAll(db)</code>
     /// </example>
-    public async static Task<IResult> DeleteAll(AcceptanceTestsDbContext db, string token)
+    public async static Task<IResult> DeleteAll(AcceptanceTestsDbContext db)
     {
-        if (token == "12345678")
-        {
-            await db.PullRequests.ExecuteDeleteAsync();
-            return Results.Ok(new { status = "ok" });
-        }
-        else
-        {
-            return Results.BadRequest(new { status = $"" });
-        }
+        await db.PullRequests.ExecuteDeleteAsync();
+        return Results.Ok(new { status = "ok" });
     }
 
     /// <summary>Finds a specific job by its globally unique name.</summary>
@@ -365,12 +414,27 @@ public class PullRequestEndpoints
     /// <param name="pullRequest">Pull request number to find, such as <c>123</c>.</param>
     /// <param name="commit">Commit hash identifying the revision.</param>
     /// <param name="cancellationToken">Cancels the query.</param>
+    private async static Task<AcceptanceJobEntity?> GetPullRequestWithoutTracking (
+        AcceptanceTestsDbContext db, 
+        Guid id, 
+        CancellationToken cancellationToken = default)
+    {
+        return await db.CurrentPullRequests.AsNoTracking().FirstAsync(row => row.Id == id, cancellationToken);
+    }
+
+    /// <summary>Finds the current job by pull request number and commit hash.</summary>
+    /// <param name="db">Database context used to query the record.</param>
+    /// <param name="pullRequest">Pull request number to find, such as <c>123</c>.</param>
+    /// <param name="commit">Commit hash identifying the revision.</param>
+    /// <param name="cancellationToken">Cancels the query.</param>
     private async static Task<AcceptanceJobEntity?> GetCurrentPullRequestFromDBWithoutTracking(
-        AcceptanceTestsDbContext db, string pullRequest, string commit, CancellationToken cancellationToken = default)
+        AcceptanceTestsDbContext db, int pullRequest, string commit, CancellationToken cancellationToken = default)
     {
         return await db.CurrentPullRequests.AsNoTracking().FirstOrDefaultAsync(row =>
             row.PullRequestNumber == pullRequest &&
             row.Commit == commit, cancellationToken);
     }
+
+    
 
 }

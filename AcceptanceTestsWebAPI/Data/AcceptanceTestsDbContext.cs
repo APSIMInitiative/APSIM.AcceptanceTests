@@ -6,6 +6,7 @@ public class AcceptanceTestsDbContext(DbContextOptions<AcceptanceTestsDbContext>
 {
     public DbSet<AcceptanceJobEntity> PullRequests => Set<AcceptanceJobEntity>();
     public DbSet<AcceptanceTaskEntity> Tasks => Set<AcceptanceTaskEntity>();
+    public DbSet<BearerTokenEntity> BearerTokens => Set<BearerTokenEntity>();
     public IQueryable<AcceptanceJobEntity> CurrentPullRequests => PullRequests.Where(run =>
         run.Id == PullRequests.Where(other =>
                 other.PullRequestNumber == run.PullRequestNumber && other.Commit == run.Commit)
@@ -29,6 +30,16 @@ public class AcceptanceTestsDbContext(DbContextOptions<AcceptanceTestsDbContext>
             // The job ID and task path together identify one task.
             entity.HasKey(e => new { e.RunId, e.Path });
             entity.HasOne(e => e.Run).WithMany().HasForeignKey(e => e.RunId).OnDelete(DeleteBehavior.Cascade);
+        });
+        modelBuilder.Entity<BearerTokenEntity>(entity =>
+        {
+            entity.ToTable("BearerTokens");
+            entity.HasKey(row => row.Id);
+            entity.Property(row => row.Jti).HasMaxLength(64).IsRequired();
+            entity.Property(row => row.Purpose).HasMaxLength(32).IsRequired();
+            entity.HasIndex(row => row.Jti).IsUnique();
+            entity.Property(row => row.CreatedAtUtc).IsRequired();
+            entity.Property(row => row.ExpiresAtUtc).IsRequired();
         });
     }
 }
