@@ -30,8 +30,8 @@ public class Application
         app.UseHttpsRedirection();
         app.UseRateLimiter();
 
-        string primaryAccessKey = app.Configuration["Azure:PrimaryAccessKey"] ?? "";
-        string storageAccountKey = app.Configuration["Azure:StorageAccountKey"] ?? "";
+        string primaryAccessKey = app.Configuration["Azure:BatchKey"] ?? "";
+        string storageAccountKey = app.Configuration["Azure:StorageKey"] ?? "";
         Utilities.Azure.Configure(primaryAccessKey, storageAccountKey);
 
         return app;
