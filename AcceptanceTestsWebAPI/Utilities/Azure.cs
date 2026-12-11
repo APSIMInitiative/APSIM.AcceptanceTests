@@ -186,8 +186,8 @@ public class Azure
 
         if (fixedSize)
         {
-            pool.DisableAutoScale();
             pool.TargetDedicatedComputeNodes = NODES_PER_JOB;
+            pool.AutoScaleEnabled = false;
         }
         else
         {
