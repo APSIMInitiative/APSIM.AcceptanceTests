@@ -46,12 +46,10 @@ public class Azure
     /// <param name="nodeNumber">The number of nodes to allocate in the pool. If not provided, it will be calculated based on the number of tasks and CPUs per node.</param>
     /// <param name="isAutoscaling">Should the pool be autoscaled?</param>
     /// <param name="vmsize">The name of a Azure VM e.g. Standard_D4d_v5. More information can be found here: https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/overview?tabs=breakdownseries%2Cgeneralsizelist%2Ccomputesizelist%2Cmemorysizelist%2Cstoragesizelist%2Cgpusizelist%2Cfpgasizelist%2Chpcsizelist </param>
-    public static string CreatePool(string name)
+    public static void CreatePool(string name)
     {
-        CloudPool pool = GetPool(name);
-        ResizePool(pool, true);
-        pool.Commit();
-        return pool.DisplayName;
+        //create the pool
+        CreatePool(name, true);
     }
 
     /// <summary>
@@ -80,21 +78,14 @@ public class Azure
     /// <param name="poolName">The Azure batch pool name</param>
     public static void CreateJobs(string[] paths, string name, int prNumber)
     {
-        if (string.IsNullOrEmpty(_batchKey))
-            throw new Exception("Azure Batch Key is not configured");
-        
-        if (string.IsNullOrEmpty(_storageKey))
-            throw new Exception("Azure Storage Key is not configured");
-
         string scriptName = "workflow.sh";
         string archiveName = "upload.tar.zst";
         string commandLine = "bash workflow.sh run_validation";
         string storageName = $"{name}-storage";
         string poolName =  $"{name}-pool";
 
-        BatchSharedKeyCredentials batchCredentials = new BatchSharedKeyCredentials(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, _batchKey);
+        using BatchClient batchClient = BatchClient.Open(GetBatchCredentials());
 
-        using BatchClient batchClient = BatchClient.Open(batchCredentials);
         CloudPool pool = batchClient.PoolOperations.ListPools().First(p => p.Id == poolName);
 
         // check if we have a pool already created.
@@ -180,7 +171,17 @@ public class Azure
     /// <summary>Resizes a pool by locating a pool with a specific name and applying an autoscal script.</summary>
     /// <param name="primaryAccessKey">An Azure batch account primary access key.</param>
     /// <param name="poolName">The name of the Azure batch pool for this run.</param>
-    public static void ResizePool(CloudPool pool, bool fixedSize)
+    public static void ResizePool(string name, bool fixedSize)
+    {
+        CloudPool pool = GetPool(name);
+        ResizePoolWithReference(pool, fixedSize);
+        pool.Commit();
+    }
+
+    /// <summary>Resizes a pool by locating a pool with a specific name and applying an autoscal script.</summary>
+    /// <param name="primaryAccessKey">An Azure batch account primary access key.</param>
+    /// <param name="poolName">The name of the Azure batch pool for this run.</param>
+    private static void ResizePoolWithReference(CloudPool pool, bool fixedSize)
     {
         if (fixedSize)
         {
@@ -195,58 +196,90 @@ public class Azure
         }
     }
 
+    private static BatchSharedKeyCredentials GetBatchCredentials()
+    {
+        if (string.IsNullOrEmpty(_batchKey))
+            throw new Exception("Azure Batch Key is not configured");
+        
+        BatchSharedKeyCredentials batchCredentials = new BatchSharedKeyCredentials(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, _batchKey);
+        return batchCredentials;
+    }
+
     /// <summary>
     /// Creates an Azure container using the given login information and name if it does not already exist.
     /// </summary>
     /// <param name="storageConnectionString">An Azure storage connection string</param>
     /// <param name="storageName">The name of the Azure storage container for this run</param>
-    private static CloudPool GetPool(string name, bool createIfNotExists = true)
+    private static void CreatePool(string name, bool preStartNodes)
     {
-        if (string.IsNullOrEmpty(_batchKey))
-            throw new Exception("Azure Batch Key is not configured");
+        using BatchClient batchClient = BatchClient.Open(GetBatchCredentials());
 
         string poolName =  GetPoolName(name);
 
-        BatchSharedKeyCredentials batchCredentials = new(AZURE_ACCOUNT_URL, AZURE_ACCOUNT_NAME, _batchKey);
-        using BatchClient batchClient = BatchClient.Open(batchCredentials);
+        //check if pool exists
+        CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
+
+        //if pool exists, simple resize
+        if (pool != null)
+        {
+            if (preStartNodes)
+                ResizePoolWithReference(pool, true);
+            else
+                ResizePoolWithReference(pool, false);
+            pool.Commit();
+            return;
+        }
+
+        //if it doesn't, create it        
+        ImageReference imageReference = new ImageReference(
+            publisher: "Canonical",
+            offer: "ubuntu-24_04-lts",
+            sku: "server-gen1",
+            version: "latest");
+
+        VirtualMachineConfiguration vmConfiguration = new VirtualMachineConfiguration(
+            imageReference: imageReference,
+            nodeAgentSkuId: "batch.node.ubuntu 24.04");
+
+        pool = batchClient.PoolOperations.CreatePool(
+            poolId: poolName,
+            virtualMachineSize: VIRTUAL_MACHINE,
+            virtualMachineConfiguration: vmConfiguration);
+        
+        pool.TaskSlotsPerNode = 2;
+        string poolPassword = GenerateRandomPassword();
+        pool.UserAccounts = new List<UserAccount>
+        {
+            new("admin", poolPassword, ElevationLevel.Admin),
+        };
+
+        if (preStartNodes)
+            ResizePoolWithReference(pool, true);
+        else
+            ResizePoolWithReference(pool, false);
+        
+        pool.Commit();
+
+        return;
+    }
+
+    /// <summary>
+    /// Creates an Azure container using the given login information and name if it does not already exist.
+    /// </summary>
+    /// <param name="storageConnectionString">An Azure storage connection string</param>
+    /// <param name="storageName">The name of the Azure storage container for this run</param>
+    private static CloudPool GetPool(string name)
+    {
+        using BatchClient batchClient = BatchClient.Open(GetBatchCredentials());
+
+        string poolName =  GetPoolName(name);
 
         //check if pool exists, go get it if it does
         CloudPool? pool = batchClient.PoolOperations.ListPools().FirstOrDefault(p => p.Id == poolName);
         if (pool != null)
             return batchClient.PoolOperations.GetPool(poolName);
-
-        if (pool == null && !createIfNotExists)
-            throw new Exception($"Tried to fetch pool {poolName} but it does not exist");
-        
-        if (pool == null)
-        {
-            ImageReference imageReference = new ImageReference(
-                publisher: "Canonical",
-                offer: "ubuntu-24_04-lts",
-                sku: "server-gen1",
-                version: "latest");
-
-            VirtualMachineConfiguration vmConfiguration = new VirtualMachineConfiguration(
-                imageReference: imageReference,
-                nodeAgentSkuId: "batch.node.ubuntu 24.04");
-
-            pool = batchClient.PoolOperations.CreatePool(
-                poolId: poolName,
-                virtualMachineSize: VIRTUAL_MACHINE,
-                virtualMachineConfiguration: vmConfiguration);
-            
-            pool.TaskSlotsPerNode = 2;
-            string poolPassword = GenerateRandomPassword();
-            pool.UserAccounts = new List<UserAccount>
-            {
-                new("admin", poolPassword, ElevationLevel.Admin),
-            };
-
-            pool.TargetDedicatedComputeNodes = 0;
-            pool.Commit();
-        }
-
-        return batchClient.PoolOperations.GetPool(poolName);
+        else
+            throw new Exception($"Tried to fetch pool for {name} with name {poolName} but it does not exist");
     }
 
     /// <summary>
